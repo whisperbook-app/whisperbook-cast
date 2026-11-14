@@ -188,9 +188,14 @@ impl ExecutionContext {
         if bytes.len() as u64 > self.max_artifact_bytes {
             return Err(Error::new("limit_exceeded", "output exceeds byte limit"));
         }
+        // The envelope names its own version: 1, or 2 for the chapter-slice outputs.
+        let schema_version = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("schema_version").and_then(Value::as_u64))
+            .unwrap_or(1) as u32;
         let r = ArtifactRef {
             schema_id: schema.into(),
-            schema_version: 1,
+            schema_version,
             sha256: digest(&bytes),
             media_type: "application/json".into(),
             byte_length: bytes.len() as u64,
@@ -245,7 +250,8 @@ fn validate_ref(r: &ArtifactRef) -> Result<(), Error> {
             .sha256
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        || r.schema_version != 1
+        || r.schema_version == 0
+        || r.schema_version > max_schema_version(&r.schema_id)
     {
         return Err(Error::new(
             "invalid_artifact_ref",
@@ -253,6 +259,13 @@ fn validate_ref(r: &ArtifactRef) -> Result<(), Error> {
         ));
     }
     Ok(())
+}
+/// Version 2 exists only for the chapter-slice analysis outputs (feature cast.chapter_slice.v1).
+fn max_schema_version(schema_id: &str) -> u32 {
+    match schema_id {
+        "whisperbook.segmentation" | "whisperbook.mentions" | "whisperbook.attribution" => 2,
+        _ => 1,
+    }
 }
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))

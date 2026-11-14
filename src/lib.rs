@@ -212,6 +212,150 @@ pub struct CharacterSheet {
     pub description: String,
     pub evidence: Vec<String>,
 }
+/// Wire feature token for chapter-sized analysis inputs.
+const CHAPTER_SLICE_FEATURE: &str = "cast.chapter_slice.v1";
+/// Artifact kinds a chapter-slice request may not carry as `context`: they would
+/// smuggle the whole book back in.
+const WHOLE_BOOK_SCHEMAS: [&str; 4] = [
+    "whisperbook.reading_book",
+    "whisperbook.raw_book",
+    "whisperbook.source_snapshot",
+    "whisperbook.book_revision",
+];
+/// One chapter, or a contiguous run of its blocks, projected from a reading book
+/// (`whisperbook.chapter_slice` version 1). It names no parent book, so its digest
+/// depends only on the text it carries. Top-level extension fields are tolerated like
+/// every other artifact; blocks are closed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChapterSlice {
+    pub schema_id: String,
+    pub schema_version: u32,
+    pub chapter_id: String,
+    pub title: String,
+    pub language: String,
+    pub extent: String,
+    pub blocks: Vec<SliceBlock>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SliceBlock {
+    pub block_id: String,
+    pub text: String,
+    pub role: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub language_ranges: Option<Vec<LanguageRange>>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LanguageRange {
+    pub range: Range,
+    pub language: String,
+}
+impl ChapterSlice {
+    /// Structural rules of the normative projection that a schema cannot state.
+    fn validate(&self) -> Result<(), Error> {
+        let bad = |m: &str| Err(Error::new("invalid_artifact", m));
+        if !matches!(self.extent.as_str(), "chapter" | "excerpt") {
+            return bad("chapter_slice extent must be chapter or excerpt");
+        }
+        if self.chapter_id.is_empty() || self.language.is_empty() {
+            return bad("chapter_slice needs chapter_id and language");
+        }
+        let mut ids = std::collections::HashSet::new();
+        for b in &self.blocks {
+            if b.block_id.is_empty() || !ids.insert(&b.block_id) {
+                return bad("chapter_slice block_id is empty or duplicated");
+            }
+            if !matches!(
+                b.role.as_str(),
+                "narration" | "dialogue" | "heading" | "note" | "furniture" | "unknown"
+            ) || b.language.as_deref() == Some("")
+            {
+                return bad("chapter_slice block role or language is invalid");
+            }
+            if let Some(ranges) = &b.language_ranges {
+                let mut end = 0;
+                if ranges.is_empty() {
+                    return bad("chapter_slice language_ranges must not be empty");
+                }
+                for r in ranges {
+                    let (s, e) = (r.range.start, r.range.end);
+                    if r.language.is_empty()
+                        || s >= e
+                        || s < end
+                        || e > b.text.len()
+                        || !b.text.is_char_boundary(s)
+                        || !b.text.is_char_boundary(e)
+                    {
+                        return bad("chapter_slice language range is not ordered, in bounds and on character boundaries");
+                    }
+                    end = e;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// The slice as a one-chapter reading book, which is all the rule and neural engines
+    /// read (language, block order, block text and role). It has no source ranges and no
+    /// raw book: `raw_book` holds the slice reference only to fill the field, and slice
+    /// mode never dereferences it.
+    fn as_book(&self, slice: &ArtifactRef) -> ReadingBook {
+        ReadingBook {
+            schema_id: "whisperbook.reading_book".into(),
+            schema_version: 1,
+            raw_book: slice.clone(),
+            source_map: vec![],
+            language: self.language.clone(),
+            chapters: vec![Chapter {
+                chapter_id: self.chapter_id.clone(),
+                title: self.title.clone(),
+                block_ids: self.blocks.iter().map(|b| b.block_id.clone()).collect(),
+            }],
+            blocks: self
+                .blocks
+                .iter()
+                .map(|b| Block {
+                    block_id: b.block_id.clone(),
+                    text: b.text.clone(),
+                    role: b.role.clone(),
+                    source_ranges: vec![],
+                })
+                .collect(),
+            coverage: json!({"status":"partial"}),
+        }
+    }
+}
+/// Version 2 of segmentation, mentions and attribution: bound to the analysed chapter
+/// slice instead of the whole reading book. Block ids and byte ranges are those of the
+/// reading book's blocks, because a slice block is a verbatim projection of one.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SegmentationV2 {
+    pub schema_id: String,
+    pub schema_version: u32,
+    pub chapter_slice: ArtifactRef,
+    pub chapter_id: String,
+    pub spans: Vec<Span>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MentionsV2 {
+    pub schema_id: String,
+    pub schema_version: u32,
+    pub chapter_slice: ArtifactRef,
+    pub segmentation: ArtifactRef,
+    pub chapter_id: String,
+    pub mentions: Vec<Mention>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AttributionV2 {
+    pub schema_id: String,
+    pub schema_version: u32,
+    pub chapter_slice: ArtifactRef,
+    pub segmentation: ArtifactRef,
+    pub cast_candidates: ArtifactRef,
+    pub decisions: Vec<Decision>,
+}
 /// Capability metadata for engine integrations; unsupported packs are never silently loaded.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EngineCapabilities {
@@ -346,20 +490,43 @@ pub struct Event {
 }
 
 pub fn describe() -> Value {
+    let book = ("reading_book", vec![1]);
+    let slice = ("chapter_slice", vec![1]);
+    let segmentation = ("segmentation", vec![1, 2]);
+    let mentions = ("mentions", vec![1, 2]);
     let operations = [
-        ("cast.segment",vec!["reading_book"],"segmentation"),
-        ("cast.mentions",vec!["reading_book","segmentation"],"mentions"),
-        ("cast.reconcile",vec!["mentions","cast_snapshot","corrections"],"cast_candidates"),
-        ("cast.attribute",vec!["reading_book","segmentation","cast_candidates","corrections","cast_snapshot","attribution"],"attribution"),
-        ("cast.describe",vec!["cast_candidates","mentions"],"character_sheet")
+        ("cast.segment",vec![slice.clone(),book.clone()],("segmentation",vec![1,2])),
+        ("cast.mentions",vec![slice.clone(),book.clone(),segmentation.clone()],("mentions",vec![1,2])),
+        ("cast.reconcile",vec![mentions.clone(),("cast_snapshot",vec![1]),("corrections",vec![1])],("cast_candidates",vec![1])),
+        ("cast.attribute",vec![slice,book,segmentation,("cast_candidates",vec![1]),("corrections",vec![1]),("cast_snapshot",vec![1]),("attribution",vec![1,2])],("attribution",vec![1,2])),
+        ("cast.describe",vec![("cast_candidates",vec![1]),mentions],("character_sheet",vec![1]))
     ].into_iter().map(|(operation_id,inputs,output)| json!({
         "operation_id":operation_id,"operation_versions":[1],
-        "input_schema_versions":inputs.into_iter().map(|s|json!({"schema_id":format!("whisperbook.{s}"),"versions":[1]})).collect::<Vec<_>>(),
-        "output_schema_versions":[{"schema_id":format!("whisperbook.{output}"),"versions":[1]}],
-        "features":if operation_id == "cast.attribute" {vec!["en-fr-rule-baseline", "offline-neural-attribution"]} else {vec!["en-fr-rule-baseline"]},"languages":["en","fr","en-US","en-GB","fr-FR"],"media_types":["application/json"],
+        "input_schema_versions":inputs.into_iter().map(|(s,v)|json!({"schema_id":format!("whisperbook.{s}"),"versions":v})).collect::<Vec<_>>(),
+        "output_schema_versions":[{"schema_id":format!("whisperbook.{}",output.0),"versions":output.1}],
+        "features":operation_features(operation_id),"languages":["en","fr","en-US","en-GB","fr-FR"],"media_types":["application/json"],
         "profiles":[{"profile_id":"default","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":[],"settings":{}},{"profile_id":"rules-en-fr-v1","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":[],"settings":{}},{"profile_id":neural::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":[neural::model_ref()],"settings":{}}]
     })).collect::<Vec<_>>();
-    json!({"wire_version":"1.0.0","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","operations":operations,"diagnostic":false})
+    json!({"wire_version":"1.2.0","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","operations":operations,"diagnostic":false})
+}
+
+/// Features an operation can honour; a required feature outside this list is `unsupported`.
+fn operation_features(operation_id: &str) -> Vec<&'static str> {
+    let mut features = vec!["en-fr-rule-baseline"];
+    if operation_id == "cast.attribute" {
+        features.push("offline-neural-attribution");
+    }
+    if is_analysis_operation(operation_id) {
+        features.push(CHAPTER_SLICE_FEATURE);
+    }
+    features
+}
+/// The operations that accept either a whole book or a chapter slice.
+fn is_analysis_operation(operation_id: &str) -> bool {
+    matches!(
+        operation_id,
+        "cast.segment" | "cast.mentions" | "cast.attribute"
+    )
 }
 
 pub fn neural_configuration() -> Value {
@@ -464,11 +631,12 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
             "context grants differ from invocation",
         ));
     }
-    if req
-        .required_features
-        .iter()
-        .any(|s| s != "en-fr-rule-baseline" && s != "offline-neural-attribution")
-    {
+    let features = operation_features(&req.operation_id);
+    if req.required_features.iter().any(|s| {
+        !(s == "en-fr-rule-baseline"
+            || s == "offline-neural-attribution"
+            || (s == CHAPTER_SLICE_FEATURE && features.contains(&CHAPTER_SLICE_FEATURE)))
+    }) {
         return Err(Error::new(
             "unsupported",
             "required feature is not implemented",
@@ -514,45 +682,70 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
     let mut observations = vec![];
     let output = match req.operation_id.as_str() {
         "cast.segment" => {
-            let p: SegmentPayload = decode(req.payload.clone())?;
-            validate_aux(ctx, &p.context, p.constraints.as_ref())?;
-            let book: ReadingBook = read(ctx, &p.reading_book, "whisperbook.reading_book")?;
-            rules::validate_book(&book)?;
+            let (p, slice): (SegmentPayload, bool) = analysis_payload(req)?;
+            validate_aux(ctx, &p.context, p.constraints.as_ref(), slice)?;
+            let book = load_text(ctx, &p.reading_book, slice, &p.context)?;
             let spans = rules::segment(&book, &p.chapter_id)?;
-            ctx.write_json(
-                "whisperbook.segmentation",
-                &Segmentation {
-                    schema_id: "whisperbook.segmentation".into(),
-                    schema_version: 1,
-                    reading_book: p.reading_book,
-                    chapter_id: p.chapter_id,
-                    spans,
-                },
-            )
+            if slice {
+                ctx.write_json(
+                    "whisperbook.segmentation",
+                    &SegmentationV2 {
+                        schema_id: "whisperbook.segmentation".into(),
+                        schema_version: 2,
+                        chapter_slice: p.reading_book,
+                        chapter_id: p.chapter_id,
+                        spans,
+                    },
+                )
+            } else {
+                ctx.write_json(
+                    "whisperbook.segmentation",
+                    &Segmentation {
+                        schema_id: "whisperbook.segmentation".into(),
+                        schema_version: 1,
+                        reading_book: p.reading_book,
+                        chapter_id: p.chapter_id,
+                        spans,
+                    },
+                )
+            }
         }
         "cast.mentions" => {
-            let p: MentionsPayload = decode(req.payload.clone())?;
-            validate_aux(ctx, &p.context, p.constraints.as_ref())?;
-            let book: ReadingBook = read(ctx, &p.reading_book, "whisperbook.reading_book")?;
-            rules::validate_book(&book)?;
-            let seg: Segmentation = read(ctx, &p.segmentation, "whisperbook.segmentation")?;
+            let (p, slice): (MentionsPayload, bool) = analysis_payload(req)?;
+            validate_aux(ctx, &p.context, p.constraints.as_ref(), slice)?;
+            let book = load_text(ctx, &p.reading_book, slice, &p.context)?;
+            let seg = read_segmentation(ctx, &p.segmentation, slice)?;
             rules::validate_segmentation(&book, &seg, &p.reading_book)?;
             let mentions = rules::mentions(&book, &seg)?;
-            ctx.write_json(
-                "whisperbook.mentions",
-                &Mentions {
-                    schema_id: "whisperbook.mentions".into(),
-                    schema_version: 1,
-                    reading_book: p.reading_book,
-                    segmentation: p.segmentation,
-                    chapter_id: seg.chapter_id,
-                    mentions,
-                },
-            )
+            if slice {
+                ctx.write_json(
+                    "whisperbook.mentions",
+                    &MentionsV2 {
+                        schema_id: "whisperbook.mentions".into(),
+                        schema_version: 2,
+                        chapter_slice: p.reading_book,
+                        segmentation: p.segmentation,
+                        chapter_id: seg.chapter_id,
+                        mentions,
+                    },
+                )
+            } else {
+                ctx.write_json(
+                    "whisperbook.mentions",
+                    &Mentions {
+                        schema_id: "whisperbook.mentions".into(),
+                        schema_version: 1,
+                        reading_book: p.reading_book,
+                        segmentation: p.segmentation,
+                        chapter_id: seg.chapter_id,
+                        mentions,
+                    },
+                )
+            }
         }
         "cast.reconcile" => {
             let p: ReconcilePayload = decode(req.payload.clone())?;
-            validate_aux(ctx, &p.context, p.corrections.as_ref())?;
+            validate_aux(ctx, &p.context, p.corrections.as_ref(), false)?;
             if let Some(r) = &p.accepted_cast {
                 let _: Value = read(ctx, r, "whisperbook.cast_snapshot")?;
             }
@@ -574,14 +767,13 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
             ctx.write_json("whisperbook.cast_candidates", &candidates)
         }
         "cast.attribute" => {
-            let p: AttributePayload = decode(req.payload.clone())?;
+            let (p, slice): (AttributePayload, bool) = analysis_payload(req)?;
             if let Some(r) = &p.accepted_cast {
                 let _: Value = read(ctx, r, "whisperbook.cast_snapshot")?;
             }
-            validate_aux(ctx, &p.context, p.constraints.as_ref())?;
-            let book: ReadingBook = read(ctx, &p.reading_book, "whisperbook.reading_book")?;
-            rules::validate_book(&book)?;
-            let seg: Segmentation = read(ctx, &p.segmentation, "whisperbook.segmentation")?;
+            validate_aux(ctx, &p.context, p.constraints.as_ref(), slice)?;
+            let book = load_text(ctx, &p.reading_book, slice, &p.context)?;
+            let seg = read_segmentation(ctx, &p.segmentation, slice)?;
             rules::validate_segmentation(&book, &seg, &p.reading_book)?;
             let candidates: Candidates =
                 read(ctx, &p.cast_candidates, "whisperbook.cast_candidates")?;
@@ -613,38 +805,65 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                 rules::attribute(&book, &seg, &scoped)?
             };
             if let Some(r) = &p.constraints {
-                preserve_corrections(
-                    ctx,
-                    r,
-                    p.accepted_cast.as_ref(),
-                    &p.cast_candidates,
-                    &book,
-                    &seg,
-                    &mut decisions,
-                )?;
+                if slice {
+                    apply_corrections(
+                        ctx,
+                        r,
+                        p.accepted_cast.as_ref(),
+                        &p.cast_candidates,
+                        &book,
+                        &seg,
+                        &mut decisions,
+                        Placement::Quoted,
+                    )?;
+                } else {
+                    preserve_corrections(
+                        ctx,
+                        r,
+                        p.accepted_cast.as_ref(),
+                        &p.cast_candidates,
+                        &book,
+                        &seg,
+                        &mut decisions,
+                    )?;
+                }
             }
             let decisions = decisions
                 .into_iter()
                 .map(decode)
                 .collect::<Result<Vec<Decision>, Error>>()?;
-            ctx.write_json(
-                "whisperbook.attribution",
-                &Attribution {
-                    schema_id: "whisperbook.attribution".into(),
-                    schema_version: 1,
-                    reading_book: p.reading_book,
-                    segmentation: p.segmentation,
-                    cast_candidates: p.cast_candidates,
-                    decisions,
-                },
-            )
+            if slice {
+                ctx.write_json(
+                    "whisperbook.attribution",
+                    &AttributionV2 {
+                        schema_id: "whisperbook.attribution".into(),
+                        schema_version: 2,
+                        chapter_slice: p.reading_book,
+                        segmentation: p.segmentation,
+                        cast_candidates: p.cast_candidates,
+                        decisions,
+                    },
+                )
+            } else {
+                ctx.write_json(
+                    "whisperbook.attribution",
+                    &Attribution {
+                        schema_id: "whisperbook.attribution".into(),
+                        schema_version: 1,
+                        reading_book: p.reading_book,
+                        segmentation: p.segmentation,
+                        cast_candidates: p.cast_candidates,
+                        decisions,
+                    },
+                )
+            }
         }
         "cast.describe" => {
             let p: DescribePayload = decode(req.payload.clone())?;
             if let Some(r) = &p.accepted_cast {
                 let _: Value = read(ctx, r, "whisperbook.cast_snapshot")?;
             }
-            validate_aux(ctx, &p.context, p.constraints.as_ref())?;
+            validate_aux(ctx, &p.context, p.constraints.as_ref(), false)?;
             let cast: Candidates = read(ctx, &p.cast_candidates, "whisperbook.cast_candidates")?;
             validate_candidates(ctx, &cast)?;
             let candidate = cast
@@ -654,7 +873,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                 .ok_or_else(|| Error::new("invalid_request", "candidate_id not found"))?;
             let mut evidence = vec![];
             for e in &candidate.evidence {
-                let set: Mentions = read(ctx, &e.mentions, "whisperbook.mentions")?;
+                let set = read_mentions(ctx, &e.mentions)?;
                 let m = set
                     .mentions
                     .iter()
@@ -676,11 +895,157 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
     output.map(|artifact| (artifact, observations))
 }
 
+/// Splits an analysis request into whole-book or chapter-slice mode. Exactly one of
+/// `reading_book` and `chapter_slice` is named, and a chapter slice must be accompanied
+/// by the required feature (the request schema's rule). In slice mode the slice
+/// reference is moved into the `reading_book` field of the shared payload structs: from
+/// there on that field means "the text basis", which is the slice. Every other payload
+/// field keeps its meaning and its closed-object checking.
+fn analysis_payload<T: serde::de::DeserializeOwned>(req: &Request) -> Result<(T, bool), Error> {
+    let mut payload = req.payload.clone();
+    let object = payload
+        .as_object_mut()
+        .ok_or_else(|| Error::new("invalid_request", "payload must be an object"))?;
+    let slice = match (
+        object.contains_key("reading_book"),
+        object.contains_key("chapter_slice"),
+    ) {
+        (true, false) => false,
+        (false, true) => true,
+        _ => {
+            return Err(Error::new(
+                "invalid_request",
+                "payload must name exactly one of reading_book or chapter_slice",
+            ))
+        }
+    };
+    if slice {
+        if !req
+            .required_features
+            .iter()
+            .any(|f| f == CHAPTER_SLICE_FEATURE)
+        {
+            return Err(Error::new(
+                "invalid_request",
+                "a chapter_slice payload must require cast.chapter_slice.v1",
+            ));
+        }
+        let basis = object.remove("chapter_slice").unwrap();
+        object.insert("reading_book".into(), basis);
+    }
+    Ok((decode(payload)?, slice))
+}
+/// Loads the analysed text. Whole-book mode reads the reading book. Slice mode reads
+/// the chapter slice and the declared context slices and nothing else; the result is a
+/// one-chapter view of the slice.
+fn load_text(
+    ctx: &ExecutionContext,
+    basis: &ArtifactRef,
+    slice: bool,
+    context: &[ArtifactRef],
+) -> Result<ReadingBook, Error> {
+    if !slice {
+        let book: ReadingBook = read(ctx, basis, "whisperbook.reading_book")?;
+        rules::validate_book(&book)?;
+        return Ok(book);
+    }
+    let chapter: ChapterSlice = read(ctx, basis, "whisperbook.chapter_slice")?;
+    chapter.validate()?;
+    if chapter.extent != "chapter" {
+        return Err(Error::new(
+            "invalid_artifact",
+            "the analysed chapter_slice must have extent chapter",
+        ));
+    }
+    let own: std::collections::HashSet<_> = chapter.blocks.iter().map(|b| &b.block_id).collect();
+    for r in context
+        .iter()
+        .filter(|r| r.schema_id == "whisperbook.chapter_slice")
+    {
+        let excerpt: ChapterSlice = read(ctx, r, "whisperbook.chapter_slice")?;
+        excerpt.validate()?;
+        if excerpt.blocks.iter().any(|b| own.contains(&b.block_id)) {
+            return Err(Error::new(
+                "incompatible_inputs",
+                "context slice repeats a block of the analysed chapter",
+            ));
+        }
+    }
+    let book = chapter.as_book(basis);
+    rules::validate_book(&book)?;
+    Ok(book)
+}
+/// Reads a segmentation of the matching mode. Version 2 is normalised into the shared
+/// struct with its slice reference in the `reading_book` field.
+fn read_segmentation(
+    ctx: &ExecutionContext,
+    r: &ArtifactRef,
+    slice: bool,
+) -> Result<Segmentation, Error> {
+    if !slice {
+        return read(ctx, r, "whisperbook.segmentation");
+    }
+    let v2: SegmentationV2 = read_v2(ctx, r, "whisperbook.segmentation")?;
+    Ok(Segmentation {
+        schema_id: v2.schema_id,
+        schema_version: v2.schema_version,
+        reading_book: v2.chapter_slice,
+        chapter_id: v2.chapter_id,
+        spans: v2.spans,
+    })
+}
+/// Reads mentions of either version, normalised like `read_segmentation`.
+fn read_mentions(ctx: &ExecutionContext, r: &ArtifactRef) -> Result<Mentions, Error> {
+    if r.schema_version != 2 {
+        return read(ctx, r, "whisperbook.mentions");
+    }
+    let v2: MentionsV2 = read_v2(ctx, r, "whisperbook.mentions")?;
+    Ok(Mentions {
+        schema_id: v2.schema_id,
+        schema_version: v2.schema_version,
+        reading_book: v2.chapter_slice,
+        segmentation: v2.segmentation,
+        chapter_id: v2.chapter_id,
+        mentions: v2.mentions,
+    })
+}
+/// Version 2 artifacts replace `reading_book` with `chapter_slice` and must not carry both.
+fn read_v2<T: serde::de::DeserializeOwned>(
+    ctx: &ExecutionContext,
+    r: &ArtifactRef,
+    schema: &str,
+) -> Result<T, Error> {
+    if r.schema_version != 2 {
+        return Err(Error::new(
+            "incompatible_inputs",
+            format!("chapter-slice analysis needs {schema} version 2"),
+        ));
+    }
+    let value: Value = read(ctx, r, schema)?;
+    if value.get("reading_book").is_some() {
+        return Err(Error::new(
+            "invalid_artifact",
+            "a version 2 artifact must not reference the reading_book",
+        ));
+    }
+    decode(value)
+}
 fn validate_aux(
     ctx: &ExecutionContext,
     context: &[ArtifactRef],
     constraints: Option<&ArtifactRef>,
+    slice: bool,
 ) -> Result<(), Error> {
+    if slice
+        && context
+            .iter()
+            .any(|r| WHOLE_BOOK_SCHEMAS.contains(&r.schema_id.as_str()))
+    {
+        return Err(Error::new(
+            "invalid_request",
+            "chapter-slice context may not carry reading_book, raw_book, source_snapshot or book_revision",
+        ));
+    }
     for r in context {
         ctx.read_json(r)?;
     }
@@ -702,6 +1067,16 @@ fn validate_aux(
     }
     Ok(())
 }
+/// How a speaker correction finds the spans it governs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    /// Whole-book mode: the anchor's source range must overlap the block's source ranges.
+    Anchored,
+    /// Slice mode: a slice carries no source ranges, so only the target span id or the
+    /// anchor quote inside the span places a correction. A quote that places in several
+    /// spans suppresses all of them and applies nothing, exactly as an ambiguous anchor does.
+    Quoted,
+}
 fn preserve_corrections(
     ctx: &ExecutionContext,
     r: &ArtifactRef,
@@ -710,6 +1085,28 @@ fn preserve_corrections(
     book: &ReadingBook,
     seg: &Segmentation,
     decisions: &mut [Value],
+) -> Result<(), Error> {
+    apply_corrections(
+        ctx,
+        r,
+        accepted_cast,
+        candidates_ref,
+        book,
+        seg,
+        decisions,
+        Placement::Anchored,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn apply_corrections(
+    ctx: &ExecutionContext,
+    r: &ArtifactRef,
+    accepted_cast: Option<&ArtifactRef>,
+    candidates_ref: &ArtifactRef,
+    book: &ReadingBook,
+    seg: &Segmentation,
+    decisions: &mut [Value],
+    placement: Placement,
 ) -> Result<(), Error> {
     let corrections: Value = read(ctx, r, "whisperbook.corrections")?;
     let accepted = match accepted_cast {
@@ -725,8 +1122,11 @@ fn preserve_corrections(
             ));
         }
     }
-    let raw: Value = read(ctx, &book.raw_book, "whisperbook.raw_book")?;
-    let source = raw.get("source_snapshot");
+    let raw: Option<Value> = match placement {
+        Placement::Anchored => Some(read(ctx, &book.raw_book, "whisperbook.raw_book")?),
+        Placement::Quoted => None,
+    };
+    let source = raw.as_ref().and_then(|raw| raw.get("source_snapshot"));
     let entries = corrections
         .get("corrections")
         .and_then(Value::as_array)
@@ -762,14 +1162,15 @@ fn preserve_corrections(
                     .find(|b| b.block_id == span.block_id)
                     .unwrap();
                 !quote.is_empty()
-                    && source == anchor_source
                     && block.text[span.range.start..span.range.end].contains(quote)
-                    && anchor_range.as_ref().is_some_and(|a| {
-                        block
-                            .source_ranges
-                            .iter()
-                            .any(|s| s.start < a.end && a.start < s.end)
-                    })
+                    && (placement == Placement::Quoted
+                        || (source == anchor_source
+                            && anchor_range.as_ref().is_some_and(|a| {
+                                block
+                                    .source_ranges
+                                    .iter()
+                                    .any(|s| s.start < a.end && a.start < s.end)
+                            })))
             })
             .map(|(i, _)| i)
             .collect();
@@ -813,10 +1214,10 @@ fn preserve_corrections(
 }
 
 fn validated_mentions(ctx: &ExecutionContext, r: &ArtifactRef) -> Result<Mentions, Error> {
-    let mentions: Mentions = read(ctx, r, "whisperbook.mentions")?;
-    let book: ReadingBook = read(ctx, &mentions.reading_book, "whisperbook.reading_book")?;
-    let seg: Segmentation = read(ctx, &mentions.segmentation, "whisperbook.segmentation")?;
-    rules::validate_book(&book)?;
+    let mentions = read_mentions(ctx, r)?;
+    let slice = r.schema_version == 2;
+    let book = load_text(ctx, &mentions.reading_book, slice, &[])?;
+    let seg = read_segmentation(ctx, &mentions.segmentation, slice)?;
     rules::validate_segmentation(&book, &seg, &mentions.reading_book)?;
     rules::validate_mentions(&book, &seg, &mentions)?;
     Ok(mentions)
@@ -831,7 +1232,7 @@ fn chapter_candidates(
 ) -> Result<Candidates, Error> {
     let mut scoped_sets = std::collections::HashSet::new();
     for reference in &cast.mention_sets {
-        let mentions: Mentions = read(ctx, reference, "whisperbook.mentions")?;
+        let mentions = read_mentions(ctx, reference)?;
         if mentions.reading_book == *reading && mentions.chapter_id == chapter {
             scoped_sets.insert(reference.clone());
         }
