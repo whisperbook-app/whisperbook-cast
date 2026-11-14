@@ -1,0 +1,13 @@
+Authored evaluation of speaker attribution; these examples are not training data or an accuracy benchmark for novels.
+{"raw_model_output":"{\"entities\":[{\"evidence\":[\"N1\",\"N2\"],\"identity_ambiguous\":false,\"id\":\"C0\"},{\"evidence\":[\"N0\"],\"identity_ambiguous\":false,\"id\":\"C1\"},{\"evidence\":[\"N0\"],\"identity_ambiguous\":false,\"id\":\"C2\"}]}"}
+{"raw_model_output":"{\"evidence\":[\"E0\",\"E2\"],\"basis\":\"resolved_reporting\",\"speaker\":\"C0\"}"}
+{"raw_model_output":"{\"evidence\":[\"E3\",\"E4\"],\"basis\":\"action_continuation\",\"speaker\":\"C1\"}"}
+{"raw_model_output":"{\"entities\":[{\"evidence\":[\"N1\",\"N2\"],\"identity_ambiguous\":false,\"id\":\"C2\"}]}"}
+{"raw_model_output":"{\"entities\":[{\"evidence\":[\"N0\"],\"identity_ambiguous\":false,\"id\":\"C0\"},{\"evidence\":[\"N0\"],\"identity_ambiguous\":false,\"id\":\"C3\"}]}"}
+{"raw_model_output":"{\"entities\":[{\"evidence\":[\"N1\"],\"identity_ambiguous\":false,\"id\":\"C0\"},{\"evidence\":[\"N0\",\"N1\"],\"identity_ambiguous\":false,\"id\":\"C1\"},{\"evidence\":[\"N0\"],\"identity_ambiguous\":false,\"id\":\"C2\"}]}"}
+{"raw_model_output":"{\"evidence\":[\"E0\",\"E2\"],\"basis\":\"resolved_reporting\",\"speaker\":\"C0\"}"}
+{"raw_model_output":"{\"evidence\":[\"E0\",\"E3\"],\"basis\":\"action_continuation\",\"speaker\":\"C1\"}"}
+{"raw_model_output":"{\"entities\":[{\"evidence\":[\"N1\"],\"identity_ambiguous\":false,\"id\":\"C0\"},{\"evidence\":[\"N2\"],\"identity_ambiguous\":false,\"id\":\"C1\"},{\"evidence\":[\"N3\"],\"identity_ambiguous\":false,\"id\":\"C2\"}]}"}
+{"raw_model_output":"{\"evidence\":[\"E2\",\"E1\"],\"basis\":\"named_reporting\",\"speaker\":\"C0\"}"}
+{"raw_model_output":"{\"evidence\":[\"E3\",\"E4\"],\"basis\":\"action_continuation\",\"speaker\":\"C1\"}"}
+{"raw_model_output":"{\"entities\":[{\"evidence\":[\"N0\"],\"identity_ambiguous\":false,\"id\":\"C0\"},{\"evidence\":[\"N1\"],\"identity_ambiguous\":false,\"id\":\"C1\"},{\"evidence\":[\"N0\"],\"identity_ambiguous\":false,\"id\":\"C2\"}]}"}

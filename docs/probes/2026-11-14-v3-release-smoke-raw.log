@@ -1,0 +1,11 @@
+Small authored release checks for explicit EN/FR subjects, unsupported place identities and explicitly shared-name uncertainty; not representative accuracy data.
+{"raw_model_output":"{\"entities\":[{\"evidence\":[\"N0\"],\"identity_ambiguous\":false,\"id\":\"C0\"}]}"}
+{"raw_model_output":"{\"entities\":[{\"evidence\":[\"N0\"],\"identity_ambiguous\":false,\"id\":\"C0\"}]}"}
+{"raw_model_output":"{\"entities\":[{\"evidence\":[\"N0\"],\"identity_ambiguous\":false,\"id\":\"C0\"},{\"evidence\":[\"N0\"],\"identity_ambiguous\":true,\"id\":\"C1\"}]}"}
+{"raw_model_output":"{\"entities\":[{\"evidence\":[\"N0\"],\"identity_ambiguous\":false,\"id\":\"C0\"},{\"evidence\":[\"N0\"],\"identity_ambiguous\":false,\"id\":\"C1\"}]}"}
+{"raw_model_output":"{\"entities\":[{\"evidence\":[\"N0\",\"N1\"],\"identity_ambiguous\":false,\"id\":\"C0\"},{\"evidence\":[\"N1\",\"N2\"],\"identity_ambiguous\":false,\"id\":\"C1\"}]}"}
+{"raw_model_output":"{\"evidence\":[\"E0\",\"E1\"],\"basis\":\"named_reporting\",\"speaker\":\"C0\"}"}
+{"raw_model_output":"{\"evidence\":[\"E2\",\"E3\"],\"basis\":\"action_continuation\",\"speaker\":\"C1\"}"}
+{"raw_model_output":"{\"entities\":[{\"evidence\":[\"N0\",\"N1\"],\"identity_ambiguous\":false,\"id\":\"C0\"},{\"evidence\":[\"N1\",\"N2\"],\"identity_ambiguous\":false,\"id\":\"C1\"}]}"}
+{"raw_model_output":"{\"evidence\":[\"E0\",\"E1\"],\"basis\":\"named_reporting\",\"speaker\":\"C0\"}"}
+{"raw_model_output":"{\"evidence\":[\"E2\",\"E3\"],\"basis\":\"action_continuation\",\"speaker\":\"C1\"}"}
