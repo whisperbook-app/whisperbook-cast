@@ -1,0 +1,39 @@
+{
+  "profile": {
+    "profile_id": "neural-qwen3-1.7b-q4-v1",
+    "adapter_id": "whisperbook-cast",
+    "adapter_version": "0.1.0",
+    "model_assets": [
+      {
+        "schema_id": "whisperbook.model_asset",
+        "schema_version": 1,
+        "sha256": "72c5c3cb38fa32d5256e2fe30d03e7a64c6c79e668ad84057e3bd66e250b24fb",
+        "media_type": "application/vnd.gguf",
+        "byte_length": 1282439584
+      }
+    ],
+    "settings": {}
+  },
+  "source": {
+    "repository": "bartowski/Qwen_Qwen3-1.7B-GGUF",
+    "revision": "dcb19155b962dbb6389f4691a982043a8e651022",
+    "file": "Qwen_Qwen3-1.7B-Q4_K_M.gguf",
+    "url": "https://huggingface.co/bartowski/Qwen_Qwen3-1.7B-GGUF/resolve/dcb19155b962dbb6389f4691a982043a8e651022/Qwen_Qwen3-1.7B-Q4_K_M.gguf",
+    "upstream_model": "Qwen/Qwen3-1.7B",
+    "license": "Apache-2.0"
+  },
+  "runtime": {
+    "crate": "llama-cpp-2",
+    "version": "0.1.161",
+    "native_revision": "d81235049384534c167caea52b85a694f6103d14",
+    "backend": "cpu",
+    "threads": 4,
+    "context_tokens": 2048,
+    "max_output_tokens": 96,
+    "sampler": "GBNF candidate/evidence enums, then greedy",
+    "template": "qwen3-chatml-hard-nonthinking-v1",
+    "prompt": "source-evidence-speaker-v1",
+    "timeout_seconds_per_utterance": 120
+  },
+  "install": "Store exact GGUF bytes as objects/<sha256> in the host-owned object store and grant the full ArtifactRef. No runtime network or automatic downloads."
+}
