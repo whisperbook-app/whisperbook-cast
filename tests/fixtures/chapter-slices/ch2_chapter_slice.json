@@ -1,0 +1,15 @@
+{
+  "schema_id": "whisperbook.chapter_slice",
+  "schema_version": 1,
+  "chapter_id": "ch2",
+  "title": "La ville",
+  "language": "fr",
+  "extent": "chapter",
+  "blocks": [
+    {
+      "block_id": "b6",
+      "text": "Mathilde dormit à Calais sous la pluie.",
+      "role": "narration"
+    }
+  ]
+}

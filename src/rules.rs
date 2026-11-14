@@ -7,10 +7,7 @@ pub(crate) fn cast_source_block(block: &Block) -> bool {
 }
 
 pub(crate) fn validate_book(book: &ReadingBook) -> Result<(), Error> {
-    if !matches!(
-        book.language.as_str(),
-        "en" | "fr" | "en-US" | "en-GB" | "fr-FR"
-    ) {
+    if !language_supported(&book.language) {
         return Err(Error::new("unsupported", "rule engine supports EN/FR only"));
     }
     let mut ids = HashSet::new();

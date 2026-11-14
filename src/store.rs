@@ -39,8 +39,11 @@ impl ExecutionContext {
                 "objects directory must not be a symlink",
             ));
         }
+        // Only the shape of a grant is checked here. Whether the processor reads the
+        // artifact version at all is decided from the reference when a request is run,
+        // so an unreadable version is answered with an event instead of ending the process.
         for r in &grants {
-            validate_ref(r)?;
+            validate_ref_shape(r)?;
         }
         Ok(Self {
             root,
@@ -59,10 +62,10 @@ impl ExecutionContext {
     pub fn grants(&self) -> &[ArtifactRef] {
         &self.grants
     }
+    /// Reads one granted JSON artifact and checks its envelope. A reference nested inside
+    /// it is neither read nor required to be granted: only the operation's dereferenced
+    /// set is read (`grants.dereferenced.v1`).
     pub fn read_json(&self, r: &ArtifactRef) -> Result<Value, Error> {
-        self.read_recursive(r, &mut HashSet::new())
-    }
-    fn read_recursive(&self, r: &ArtifactRef, seen: &mut HashSet<String>) -> Result<Value, Error> {
         self.check()?;
         let bytes = self.read(r)?;
         if r.media_type != "application/json" {
@@ -86,6 +89,17 @@ impl ExecutionContext {
                 "JSON artifact is not RFC 8785 canonical JSON",
             ));
         }
+        Ok(v)
+    }
+    /// Reads an artifact and, transitively, every reference it contains. This is the
+    /// dereferenced set of the operations whose set is the closure (whole-book analysis,
+    /// `cast.reconcile`, `cast.describe`); slice mode never calls it.
+    pub fn read_closure(&self, r: &ArtifactRef) -> Result<Value, Error> {
+        let mut seen = HashSet::new();
+        self.read_recursive(r, &mut seen)
+    }
+    fn read_recursive(&self, r: &ArtifactRef, seen: &mut HashSet<String>) -> Result<Value, Error> {
+        let v = self.read_json(r)?;
         if seen.insert(r.sha256.clone()) {
             let mut refs = vec![];
             nested_refs(&v, &mut refs)?;
@@ -244,18 +258,32 @@ impl ExecutionContext {
         result
     }
 }
-fn validate_ref(r: &ArtifactRef) -> Result<(), Error> {
+fn validate_ref_shape(r: &ArtifactRef) -> Result<(), Error> {
     if r.sha256.len() != 64
         || !r
             .sha256
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         || r.schema_version == 0
-        || r.schema_version > max_schema_version(&r.schema_id)
     {
         return Err(Error::new(
             "invalid_artifact_ref",
-            "invalid sha256 or unsupported schema version",
+            "invalid sha256 or schema version",
+        ));
+    }
+    Ok(())
+}
+/// A reference is checked before its bytes are read: a version this processor does not
+/// advertise is `unsupported`.
+fn validate_ref(r: &ArtifactRef) -> Result<(), Error> {
+    validate_ref_shape(r)?;
+    if r.schema_version > max_schema_version(&r.schema_id) {
+        return Err(Error::new(
+            "unsupported",
+            format!(
+                "{} version {} is not an advertised artifact version",
+                r.schema_id, r.schema_version
+            ),
         ));
     }
     Ok(())
@@ -279,7 +307,7 @@ fn verify(r: &ArtifactRef, bytes: &[u8]) -> Result<(), Error> {
     }
     Ok(())
 }
-fn nested_refs(v: &Value, out: &mut Vec<ArtifactRef>) -> Result<(), Error> {
+pub(crate) fn nested_refs(v: &Value, out: &mut Vec<ArtifactRef>) -> Result<(), Error> {
     match v {
         Value::Object(m)
             if m.contains_key("sha256")

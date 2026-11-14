@@ -1,8 +1,11 @@
 //! Feature `cast.chapter_slice.v1`, exercised through `execute` and the CLI only.
 //!
 //! The fixtures under `tests/fixtures/chapter-slices/` are copies of the contract's
-//! `examples/chapter-slices/` set (unreleased wire 1.2.0). Their digests are asserted,
-//! so a drift between the copy and the canonical bytes this crate writes fails loudly.
+//! `examples/chapter-slices/` set (unreleased wire 1.2.0): chapter 1 (`chapter_slice`,
+//! `segmentation`, `mentions`, `cast_candidates`, `attribution`), chapter 2 (`ch2_*`), the
+//! context excerpt and the three request examples. The stored copy is pretty JSON; the
+//! store writes canonical bytes, and the tests assert that their digests are the contract's,
+//! so a drift between the copy and the canonical bytes fails loudly.
 mod common;
 use common::*;
 use serde_json::{json, Value};
@@ -17,12 +20,46 @@ fn fixture(name: &str) -> Value {
         "chapter_slice" => include_str!("fixtures/chapter-slices/chapter_slice.json"),
         "excerpt" => include_str!("fixtures/chapter-slices/excerpt_chapter_slice.json"),
         "segmentation" => include_str!("fixtures/chapter-slices/segmentation.json"),
+        "mentions" => include_str!("fixtures/chapter-slices/mentions.json"),
+        "cast_candidates" => include_str!("fixtures/chapter-slices/cast_candidates.json"),
+        "attribution" => include_str!("fixtures/chapter-slices/attribution.json"),
+        "ch2_chapter_slice" => include_str!("fixtures/chapter-slices/ch2_chapter_slice.json"),
+        "ch2_segmentation" => include_str!("fixtures/chapter-slices/ch2_segmentation.json"),
+        "ch2_mentions" => include_str!("fixtures/chapter-slices/ch2_mentions.json"),
+        "ch2_corrections" => include_str!("fixtures/chapter-slices/ch2_corrections.json"),
+        "ch2_cast_snapshot" => include_str!("fixtures/chapter-slices/ch2_cast_snapshot.json"),
         "cast.segment" => include_str!("fixtures/chapter-slices/cast.segment.json"),
         "cast.mentions" => include_str!("fixtures/chapter-slices/cast.mentions.json"),
         "cast.attribute" => include_str!("fixtures/chapter-slices/cast.attribute.json"),
         _ => unreachable!(),
     };
     serde_json::from_str(text).unwrap()
+}
+/// Every fixture artifact with its schema id, in dependency order.
+const ARTIFACTS: [(&str, &str); 10] = [
+    ("chapter_slice", "whisperbook.chapter_slice"),
+    ("segmentation", "whisperbook.segmentation"),
+    ("mentions", "whisperbook.mentions"),
+    ("ch2_chapter_slice", "whisperbook.chapter_slice"),
+    ("ch2_segmentation", "whisperbook.segmentation"),
+    ("ch2_mentions", "whisperbook.mentions"),
+    ("cast_candidates", "whisperbook.cast_candidates"),
+    ("ch2_cast_snapshot", "whisperbook.cast_snapshot"),
+    ("excerpt", "whisperbook.chapter_slice"),
+    ("ch2_corrections", "whisperbook.corrections"),
+];
+/// Stores the named fixture artifacts (canonical bytes, so the contract's digests).
+fn put_fixtures(store: &mut Store, names: &[&str]) -> Vec<ArtifactRef> {
+    names
+        .iter()
+        .map(|name| {
+            let (_, schema) = ARTIFACTS.iter().find(|(n, _)| n == name).unwrap();
+            store.put(schema, &fixture(name))
+        })
+        .collect()
+}
+fn on_disk(store: &Store, r: &ArtifactRef) -> bool {
+    store.dir.path().join("objects").join(&r.sha256).exists()
 }
 
 /// The four artifacts of one chapter analysed in slice mode.
@@ -241,29 +278,37 @@ fn assert_v2_shape(kind: &str, v: &Value, slice: &ArtifactRef) {
 
 // ---------------------------------------------------------------- describe
 
+fn schema_versions(op: &Value, key: &str) -> Vec<(String, Vec<u64>)> {
+    op[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["schema_id"].as_str().unwrap().to_string(),
+                s["versions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_string())
+        .collect()
+}
+
 #[test]
 fn describe_advertises_the_feature_and_exact_versions() {
     let d = describe();
     let ops = d["operations"].as_array().unwrap();
     let find = |id: &str| ops.iter().find(|o| o["operation_id"] == id).unwrap();
-    let versions = |op: &Value, key: &str| -> Vec<(String, Vec<u64>)> {
-        op[key]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| {
-                (
-                    s["schema_id"].as_str().unwrap().to_string(),
-                    s["versions"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|v| v.as_u64().unwrap())
-                        .collect(),
-                )
-            })
-            .collect()
-    };
     for (id, output) in [
         ("cast.segment", "whisperbook.segmentation"),
         ("cast.mentions", "whisperbook.mentions"),
@@ -274,7 +319,7 @@ fn describe_advertises_the_feature_and_exact_versions() {
             op["features"].as_array().unwrap().contains(&json!(FEATURE)),
             "{id}"
         );
-        let inputs = versions(op, "input_schema_versions");
+        let inputs = schema_versions(op, "input_schema_versions");
         assert!(
             inputs.contains(&("whisperbook.chapter_slice".into(), vec![1])),
             "{id}"
@@ -285,13 +330,19 @@ fn describe_advertises_the_feature_and_exact_versions() {
             "{id}"
         );
         assert_eq!(
-            versions(op, "output_schema_versions"),
+            schema_versions(op, "output_schema_versions"),
             vec![(output.to_string(), vec![1, 2])]
         );
     }
     let segmentation = ("whisperbook.segmentation".to_string(), vec![1, 2]);
-    assert!(versions(find("cast.mentions"), "input_schema_versions").contains(&segmentation));
-    assert!(versions(find("cast.attribute"), "input_schema_versions").contains(&segmentation));
+    let mentions = ("whisperbook.mentions".to_string(), vec![1, 2]);
+    assert!(
+        schema_versions(find("cast.mentions"), "input_schema_versions").contains(&segmentation)
+    );
+    // cast.attribute dereferences the candidates' mention sets, of either version.
+    let attribute = schema_versions(find("cast.attribute"), "input_schema_versions");
+    assert!(attribute.contains(&segmentation));
+    assert!(attribute.contains(&mentions));
     // Reconcile and describe read mentions of either version but take no slice payload.
     for id in ["cast.reconcile", "cast.describe"] {
         let op = find(id);
@@ -299,9 +350,198 @@ fn describe_advertises_the_feature_and_exact_versions() {
             !op["features"].as_array().unwrap().contains(&json!(FEATURE)),
             "{id}"
         );
-        assert!(versions(op, "input_schema_versions")
-            .contains(&("whisperbook.mentions".to_string(), vec![1, 2])));
+        assert!(schema_versions(op, "input_schema_versions").contains(&mentions));
     }
+}
+
+/// The capabilities schema and conformance/capability-profiles.json, restated: every
+/// operation carries the capability token, every profile entry lists its own `languages`
+/// and `features` (subsets of the operation's, unique), entries are identified by their
+/// whole tuple, and neural attribution is a feature of the neural entry alone.
+#[test]
+fn describe_is_a_conforming_capability_document() {
+    let d = describe();
+    assert_eq!(d["wire_version"], "1.2.0");
+    assert_eq!(d["diagnostic"], false);
+    let mut keys: Vec<_> = d.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "adapter_id",
+            "adapter_version",
+            "diagnostic",
+            "operations",
+            "wire_version"
+        ]
+    );
+    let mut operations = vec![];
+    for op in d["operations"].as_array().unwrap() {
+        let id = op["operation_id"].as_str().unwrap();
+        operations.push(id.to_string());
+        assert_keys(
+            op,
+            &[
+                "operation_id",
+                "operation_versions",
+                "input_schema_versions",
+                "output_schema_versions",
+                "features",
+                "languages",
+                "media_types",
+                "profiles",
+            ],
+            &[],
+        );
+        let features = strings(&op["features"]);
+        let languages = strings(&op["languages"]);
+        // Capability only, never required, on every operation.
+        assert!(
+            features.contains(&"grants.dereferenced.v1".to_string()),
+            "{id}"
+        );
+        assert_eq!(
+            features.contains(&FEATURE.to_string()),
+            matches!(id, "cast.segment" | "cast.mentions" | "cast.attribute"),
+            "{id}"
+        );
+        assert_eq!(
+            features.contains(&"offline-neural-attribution".to_string()),
+            id == "cast.attribute",
+            "{id}"
+        );
+        let mut identities = vec![];
+        for entry in op["profiles"].as_array().unwrap() {
+            assert_keys(
+                entry,
+                &[
+                    "profile_id",
+                    "adapter_id",
+                    "adapter_version",
+                    "model_assets",
+                    "settings",
+                ],
+                &["languages", "features"],
+            );
+            let entry_features = strings(&entry["features"]);
+            let entry_languages = strings(&entry["languages"]);
+            assert!(!entry_languages.is_empty());
+            for f in &entry_features {
+                assert!(features.contains(f), "{id}: entry feature {f}");
+            }
+            for l in &entry_languages {
+                assert!(languages.contains(l), "{id}: entry language {l}");
+            }
+            let unique =
+                |v: &[String]| v.iter().collect::<std::collections::BTreeSet<_>>().len() == v.len();
+            assert!(unique(&entry_features) && unique(&entry_languages));
+            // Each entry honours the operation's features, except that the neural one is the
+            // only entry that honours neural attribution.
+            let neural = entry["profile_id"] == "neural-qwen3-4b-instruct-q4-v3";
+            for f in &features {
+                assert_eq!(
+                    entry_features.contains(f),
+                    f != "offline-neural-attribution" || neural,
+                    "{id} {} {f}",
+                    entry["profile_id"]
+                );
+            }
+            assert_eq!(
+                entry["model_assets"].as_array().unwrap().len(),
+                usize::from(neural)
+            );
+            identities.push(entry.to_string());
+        }
+        identities.sort();
+        identities.dedup();
+        assert_eq!(identities.len(), 3, "{id}: entries are distinct tuples");
+    }
+    assert_eq!(
+        operations,
+        [
+            "cast.segment",
+            "cast.mentions",
+            "cast.reconcile",
+            "cast.attribute",
+            "cast.describe"
+        ]
+    );
+}
+
+/// A required feature is honoured only if the selected entry lists it, and tags compare
+/// ASCII case-insensitively with no prefix or region fallback.
+#[test]
+fn entry_features_and_language_tags_are_enforced() {
+    let mut store = Store::new();
+    let book = Book::new("fr").chapter("c", "C", &[("b", "Marc dit : « Bonjour. »", "narration")]);
+    let slice = store.put("whisperbook.chapter_slice", &book.slice("c"));
+    let segment = |store: &mut Store, features: &[&str]| {
+        code(&store.try_call(
+            "cast.segment",
+            json!({"chapter_slice":slice,"chapter_id":"c"}),
+            features,
+        ))
+    };
+    // Neural attribution is not a feature of the rule entry, and cast.segment has none.
+    let mut inv = store.invocation(
+        "cast.segment",
+        json!({"chapter_slice":slice,"chapter_id":"c"}),
+        &[FEATURE, "offline-neural-attribution"],
+    );
+    assert_eq!(code(&store.execute(&inv)), "unsupported");
+    inv.request.required_features = vec![FEATURE.into(), "en-fr-rule-baseline".into()];
+    assert_eq!(code(&store.execute(&inv)), "completed");
+    assert_eq!(
+        segment(&mut store, &["future.semantic_transform"]),
+        "invalid_input"
+    );
+    for (tag, expected) in [
+        ("fr", "completed"),
+        ("FR", "completed"),
+        ("fr-fr", "completed"),
+        ("en-gb", "completed"),
+        ("fr-CA", "unsupported"),
+        ("zh-Hant", "unsupported"),
+        ("de", "unsupported"),
+    ] {
+        let mut slice_value = book.slice("c");
+        slice_value["language"] = json!(tag);
+        let r = store.put("whisperbook.chapter_slice", &slice_value);
+        assert_eq!(
+            code(&store.try_call(
+                "cast.segment",
+                json!({"chapter_slice":r,"chapter_id":"c"}),
+                SLICE
+            )),
+            expected,
+            "{tag}"
+        );
+    }
+    // The same on the other operation that names the book.
+    let (seg, _) = store.call(
+        "cast.segment",
+        json!({"chapter_slice":slice,"chapter_id":"c"}),
+        SLICE,
+    );
+    let (mentions, _) = store.call(
+        "cast.mentions",
+        json!({"chapter_slice":slice,"segmentation":seg}),
+        SLICE,
+    );
+    let (cast, _) = store.call("cast.reconcile", json!({"mention_sets":[mentions]}), WHOLE);
+    let attribute = json!({"chapter_slice":slice,"segmentation":seg,"cast_candidates":cast});
+    assert_eq!(
+        code(&store.try_call(
+            "cast.attribute",
+            attribute.clone(),
+            &[FEATURE, "offline-neural-attribution"]
+        )),
+        "unsupported"
+    );
+    assert_eq!(
+        code(&store.try_call("cast.attribute", attribute, SLICE)),
+        "completed"
+    );
 }
 
 // ---------------------------------------------------------------- contract examples
@@ -310,12 +550,11 @@ fn patched(mut request: Value) -> Invocation {
     request["request"]["execution_profile"] = json!({"profile_id":"default","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":[],"settings":{}});
     serde_json::from_value(request).unwrap()
 }
-
 #[test]
 fn contract_example_requests_run_and_outputs_match_the_v2_shapes() {
     let mut store = Store::new();
     // The copy stores canonical JCS bytes; the digests are the contract's.
-    let slice = store.put("whisperbook.chapter_slice", &fixture("chapter_slice"));
+    let slice = put_fixtures(&mut store, &["chapter_slice"]).remove(0);
     let request = fixture("cast.segment");
     assert_eq!(json!(slice), request["request"]["payload"]["chapter_slice"]);
 
@@ -333,34 +572,30 @@ fn contract_example_requests_run_and_outputs_match_the_v2_shapes() {
         ("whisperbook.segmentation", 2)
     );
     assert_v2_shape("segmentation", &store.read(&segmentation), &slice);
-    // Block ids and byte ranges address the reading blocks directly.
-    let spans = store.read(&segmentation)["spans"].clone();
-    let slice_value = fixture("chapter_slice");
-    for span in spans.as_array().unwrap() {
-        let block = slice_value["blocks"]
+    // The example's own spans are hand-written (ids, and quote heuristics of the rule
+    // engine differ), but they cover the same blocks.
+    let blocks = |v: &Value| -> std::collections::BTreeSet<String> {
+        v["spans"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|b| b["block_id"] == span["block_id"])
-            .unwrap();
-        let text = block["text"].as_str().unwrap();
-        let (s, e) = (
-            span["range"]["start"].as_u64().unwrap() as usize,
-            span["range"]["end"].as_u64().unwrap() as usize,
-        );
-        assert!(text.is_char_boundary(s) && text.is_char_boundary(e) && e <= text.len());
-    }
+            .map(|s| s["block_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        blocks(&store.read(&segmentation)),
+        blocks(&fixture("segmentation"))
+    );
 
     // The mentions example consumes the contract's own segmentation artifact.
-    let contract_segmentation = store.put("whisperbook.segmentation", &fixture("segmentation"));
+    let mut store = Store::new();
+    let granted = put_fixtures(&mut store, &["chapter_slice", "segmentation"]);
     let request = fixture("cast.mentions");
     assert_eq!(
-        json!(contract_segmentation),
+        json!(granted[1]),
         request["request"]["payload"]["segmentation"]
     );
-    let mut inv = patched(request);
-    inv.request.input_artifacts = vec![slice.clone(), contract_segmentation.clone()];
-    let outcome = store.execute(&inv);
+    let outcome = store.execute(&patched(request));
     assert_eq!(
         outcome.terminal()["type"],
         "completed",
@@ -373,62 +608,62 @@ fn contract_example_requests_run_and_outputs_match_the_v2_shapes() {
         (mentions.schema_id.as_str(), mentions.schema_version),
         ("whisperbook.mentions", 2)
     );
-    assert_v2_shape("mentions", &store.read(&mentions), &slice);
-    assert_eq!(
-        store.read(&mentions)["segmentation"],
-        json!(contract_segmentation)
-    );
+    let produced = store.read(&mentions);
+    assert_v2_shape("mentions", &produced, &slice);
+    assert_eq!(produced["segmentation"], json!(granted[1]));
+    // Every mention of the example (ids aside) is one this reader finds in the same place.
+    let shape = |m: &Value| json!([m["block_id"], m["range"], m["text"], m["kind"]]);
+    let found: Vec<Value> = produced["mentions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(shape)
+        .collect();
+    for m in fixture("mentions")["mentions"].as_array().unwrap() {
+        assert!(found.contains(&shape(m)), "{m}");
+    }
 }
 
+/// conformance/dereferenced-grants.json: a chapter-2 `cast.attribute` request whose grants
+/// and store hold the ch2 slice, its segmentation, the candidates and their two mention
+/// sets, the accepted cast, the context excerpt and the corrections, and nothing else:
+/// no chapter-1 slice or segmentation (reachable through the chapter-1 mention set) and no
+/// source snapshot (named by the correction anchor).
 #[test]
-fn contract_attribute_example_shape_runs_with_a_declared_context_excerpt() {
+fn slice_attribute_runs_without_other_chapters_or_the_source_snapshot() {
+    let request = fixture("cast.attribute");
     let mut store = Store::new();
-    // Chapter 2 of the example book, analysed with the tail of chapter 1 as context.
-    let book = Book::new("fr")
-        .chapter(
-            "ch1",
-            "Le quai",
-            &[
-                ("b3", "Is this the train to Calais?", "dialogue"),
-                ("b4", "Elle ne répondit pas.", "narration"),
-            ],
-        )
-        .chapter(
-            "ch2",
-            "Calais",
-            &[
-                ("b5", "Marc dit : « Bonjour. » Puis il partit.", "narration"),
-                ("b6", "« À demain », répondit Marc.", "dialogue"),
-            ],
-        );
-    let excerpt = store.put("whisperbook.chapter_slice", &fixture("excerpt"));
-    let (slice, seg, cast) = {
-        let slice = store.put("whisperbook.chapter_slice", &book.slice("ch2"));
-        let seg = store.call(
-            "cast.segment",
-            json!({"chapter_slice":slice,"chapter_id":"ch2","context":[excerpt]}),
-            SLICE,
-        );
-        let mentions = store.call(
-            "cast.mentions",
-            json!({"chapter_slice":slice,"segmentation":seg.0}),
-            SLICE,
-        );
-        let cast = store.call(
-            "cast.reconcile",
-            json!({"mention_sets":[mentions.0]}),
-            WHOLE,
-        );
-        (slice, seg, cast)
-    };
-    // Reuse the example request's payload keys: chapter_slice, segmentation, cast_candidates, context.
-    let mut request = fixture("cast.attribute");
-    request["request"]["payload"]["chapter_slice"] = json!(slice);
-    request["request"]["payload"]["segmentation"] = json!(seg.0);
-    request["request"]["payload"]["cast_candidates"] = json!(cast.0);
-    assert_eq!(request["request"]["payload"]["context"], json!([excerpt]));
-    request["request"]["input_artifacts"] = json!(store.grants);
-    let outcome = store.execute(&patched(request));
+    let granted = put_fixtures(
+        &mut store,
+        &[
+            "ch2_chapter_slice",
+            "ch2_segmentation",
+            "cast_candidates",
+            "mentions",
+            "ch2_mentions",
+            "ch2_cast_snapshot",
+            "excerpt",
+            "ch2_corrections",
+        ],
+    );
+    let example = patched(request.clone());
+    assert_eq!(example.request.input_artifacts.len(), granted.len());
+    for r in &granted {
+        assert!(example.request.input_artifacts.contains(r), "{r:?}");
+    }
+    // What must stay out of the store: it is the point of the token.
+    let mut scratch = Store::new();
+    let absent = put_fixtures(&mut scratch, &["chapter_slice", "segmentation"]);
+    for r in &absent {
+        assert!(!on_disk(&store, r));
+    }
+    let snapshot: ArtifactRef = serde_json::from_value(
+        fixture("ch2_corrections")["corrections"][0]["anchor"]["source_snapshot"].clone(),
+    )
+    .unwrap();
+    assert!(!on_disk(&store, &snapshot));
+
+    let outcome = store.execute(&example);
     assert_eq!(
         outcome.terminal()["type"],
         "completed",
@@ -437,11 +672,47 @@ fn contract_attribute_example_shape_runs_with_a_declared_context_excerpt() {
     );
     store.accept(&outcome);
     let attribution = outcome.output().unwrap();
-    assert_eq!(
-        (attribution.schema_id.as_str(), attribution.schema_version),
-        ("whisperbook.attribution", 2)
+    let produced = store.read(&attribution);
+    assert_v2_shape("attribution", &produced, &granted[0]);
+    // The speaker correction targets span c2-s1 by id; the accepted cast binds lc-mathilde
+    // to candidate c-mathilde of exactly these candidates, so that identity is applied.
+    let decisions = produced["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0]["span_id"], "c2-s1");
+    assert_eq!(decisions[0]["speaker_kind"], "candidate");
+    assert_eq!(decisions[0]["candidate_id"], "c-mathilde");
+
+    // Grants are a superset rule: a host that still grants the whole closure gets
+    // byte-identical output, so the extra objects are not semantic inputs.
+    let mut wide = Store::new();
+    put_fixtures(
+        &mut wide,
+        &[
+            "chapter_slice",
+            "segmentation",
+            "ch2_chapter_slice",
+            "ch2_segmentation",
+            "cast_candidates",
+            "mentions",
+            "ch2_mentions",
+            "ch2_cast_snapshot",
+            "excerpt",
+            "ch2_corrections",
+        ],
     );
-    assert_v2_shape("attribution", &store.read(&attribution), &slice);
+    let mut closure = example.clone();
+    closure.request.input_artifacts = wide.grants.clone();
+    let again = wide.execute(&closure);
+    assert_eq!(again.output().unwrap(), attribution);
+    assert_eq!(wide.bytes(&attribution), store.bytes(&attribution));
+
+    // Every member of the dereferenced set is required: the mention sets, which the
+    // candidates name, are dereferenced even though no other chapter's slice is.
+    for missing in [&granted[3], &granted[4], &granted[0], &granted[2]] {
+        let mut short = example.clone();
+        short.request.input_artifacts.retain(|r| r != missing);
+        assert_eq!(code(&store.execute(&short)), "invalid_input", "{missing:?}");
+    }
 }
 
 #[test]
@@ -452,38 +723,41 @@ fn cli_describe_and_execute_speak_the_same_contract() {
         .output()
         .unwrap();
     let described: Value = serde_json::from_slice(&described.stdout).unwrap();
+    assert_eq!(described, describe());
     assert!(described["operations"][0]["features"]
         .as_array()
         .unwrap()
         .contains(&json!(FEATURE)));
 
     let mut store = Store::new();
-    store.put("whisperbook.chapter_slice", &fixture("chapter_slice"));
+    put_fixtures(&mut store, &["chapter_slice"]);
     let inv = patched(fixture("cast.segment"));
-    let mut child = std::process::Command::new(bin)
-        .args(["execute", "--store"])
-        .arg(store.dir.path())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    use std::io::Write;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(&inv).unwrap())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    let events: Vec<Value> = String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    let last = events.last().unwrap();
+    let cli = run_cli(store.dir.path(), &serde_json::to_vec(&inv).unwrap());
+    assert!(cli.success, "{}", cli.stderr);
+    let last = cli.events.last().unwrap();
     assert_eq!(last["type"], "completed", "{last}");
     assert_eq!(last["result"]["output_refs"][0]["schema_version"], 2);
+
+    // The dereferenced-grants request, through the binary, against a store that holds
+    // exactly its eight objects.
+    let mut store = Store::new();
+    put_fixtures(
+        &mut store,
+        &[
+            "ch2_chapter_slice",
+            "ch2_segmentation",
+            "cast_candidates",
+            "mentions",
+            "ch2_mentions",
+            "ch2_cast_snapshot",
+            "excerpt",
+            "ch2_corrections",
+        ],
+    );
+    let inv = patched(fixture("cast.attribute"));
+    let cli = run_cli(store.dir.path(), &serde_json::to_vec(&inv).unwrap());
+    assert!(cli.success, "{}", cli.stderr);
+    assert_eq!(cli.events.last().unwrap()["type"], "completed");
 }
 
 // ---------------------------------------------------------------- isolation
@@ -825,7 +1099,9 @@ fn exactly_one_of_reading_book_or_chapter_slice() {
                 "{op} neither"
             );
         }
-        // Naming a slice without requiring the feature violates the request schema.
+        // Naming a slice without requiring the feature violates the request schema: it is
+        // invalid_input for every processor, checked before anything else, including a
+        // feature the processor does not implement. `unsupported` is for that feature.
         assert_eq!(
             code(&store.try_call(op, ok.clone(), WHOLE)),
             "invalid_input",
@@ -833,6 +1109,11 @@ fn exactly_one_of_reading_book_or_chapter_slice() {
         );
         assert_eq!(
             code(&store.try_call(op, ok.clone(), &["trained-classifier"])),
+            "invalid_input",
+            "{op} no feature, other unknown feature"
+        );
+        assert_eq!(
+            code(&store.try_call(op, ok.clone(), &[FEATURE, "trained-classifier"])),
             "unsupported"
         );
         assert_eq!(code(&store.try_call(op, ok, SLICE)), "completed", "{op}");
@@ -974,10 +1255,10 @@ fn malformed_slices_and_context_are_invalid_input() {
     let mut unknown = book.slice("ch1");
     unknown["blocks"][0]["extra"] = json!(1);
     assert_eq!(try_slice(unknown, vec![]), "invalid_input");
-    // Top-level extension fields are allowed, as for every other artifact.
+    // A chapter_slice is closed: unlike other artifacts it admits no top-level extension.
     let mut extended = book.slice("ch1");
     extended["note"] = json!("x");
-    assert_eq!(try_slice(extended, vec![]), "completed");
+    assert_eq!(try_slice(extended, vec![]), "invalid_input");
     // An unsupported book language is unsupported, not invalid.
     let mut german = book.slice("ch1");
     german["language"] = json!("de");
@@ -1025,7 +1306,7 @@ fn a_version_2_artifact_that_still_names_the_book_is_rejected() {
 // ---------------------------------------------------------------- corrections
 
 #[test]
-fn slice_mode_corrections_never_let_a_heuristic_speaker_stand() {
+fn slice_mode_corrections_are_placed_by_span_id_only() {
     let book = Book::new("en").chapter("c", "C", &[("b", "Alice said, \"Hello.\"", "narration")]);
     let mut store = Store::new();
     let a = analyse_slice(&mut store, &book.slice("c"), &[]);
@@ -1036,13 +1317,16 @@ fn slice_mode_corrections_never_let_a_heuristic_speaker_stand() {
         .find(|s| s["kind"] == "dialogue")
         .unwrap()
         .clone();
-    let heuristic = a.attribution.1["decisions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["span_id"] == span["span_id"])
-        .unwrap();
-    assert_eq!(heuristic["speaker_kind"], "candidate");
+    let decision_of = |attribution: &Value| -> Value {
+        attribution["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["span_id"] == span["span_id"])
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(decision_of(&a.attribution.1)["speaker_kind"], "candidate");
     let source = store.put(
         "whisperbook.source_snapshot",
         &json!({"schema_id":"whisperbook.source_snapshot","schema_version":1}),
@@ -1051,29 +1335,467 @@ fn slice_mode_corrections_never_let_a_heuristic_speaker_stand() {
     let mut attribute = |corrections: Value| -> Value {
         let r = store.put("whisperbook.corrections", &corrections);
         let (_, v) = store.call("cast.attribute", json!({"chapter_slice":a.slice,"segmentation":a.segmentation.0,"cast_candidates":a.candidates.0,"constraints":r}), SLICE);
-        v["decisions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|d| d["span_id"] == span["span_id"])
-            .unwrap()
-            .clone()
+        decision_of(&v)
     };
-    // Placed by quote (no accepted binding, so no identity is applied): unknown.
-    assert_eq!(
-        attribute(correction("accepted-utterance-1", "Hello."))["speaker_kind"],
-        "unknown"
-    );
-    // Placed by span id.
+    // Placed by span id: the heuristic speaker is withdrawn (no accepted binding, so no
+    // identity is applied).
     assert_eq!(
         attribute(correction(span["span_id"].as_str().unwrap(), ""))["speaker_kind"],
         "unknown"
     );
-    // Does not place at all: the heuristic stands.
+    // The anchor quote lies inside the span, but neither it nor the anchor range ever
+    // places a slice-mode correction: the heuristic stands.
+    assert_eq!(
+        attribute(correction("accepted-utterance-1", "Hello."))["speaker_kind"],
+        "candidate"
+    );
     assert_eq!(
         attribute(correction("accepted-utterance-2", "Goodbye."))["speaker_kind"],
         "candidate"
     );
+}
+
+#[test]
+fn slice_mode_constraints_other_than_speaker_corrections_are_invalid_input() {
+    let book = Book::new("en").chapter("c", "C", &[("b", "Alice said, \"Hello.\"", "narration")]);
+    let mut store = Store::new();
+    let a = analyse_slice(&mut store, &book.slice("c"), &[]);
+    let entry = |kind: &str| json!({"correction_id":"c","logical_target_id":"x","kind":kind,"value":"v","made_at":"2026-11-14T00:00:00Z"});
+    for kinds in [vec!["text"], vec!["speaker", "text"], vec!["pronunciation"]] {
+        let corrections = json!({"schema_id":"whisperbook.corrections","schema_version":1,"corrections":kinds.iter().map(|k| entry(k)).collect::<Vec<_>>()});
+        let r = store.put("whisperbook.corrections", &corrections);
+        let slice = &a.slice;
+        let segmentation = &a.segmentation.0;
+        let candidates = &a.candidates.0;
+        for (op, payload) in [
+            (
+                "cast.segment",
+                json!({"chapter_slice":slice,"chapter_id":"c","constraints":r}),
+            ),
+            (
+                "cast.mentions",
+                json!({"chapter_slice":slice,"segmentation":segmentation,"constraints":r}),
+            ),
+            (
+                "cast.attribute",
+                json!({"chapter_slice":slice,"segmentation":segmentation,"cast_candidates":candidates,"constraints":r}),
+            ),
+        ] {
+            let outcome = store.try_call(op, payload, SLICE);
+            assert_eq!(code(&outcome), "invalid_input", "{op} {kinds:?}");
+            assert!(!outcome.events.iter().any(|e| e.body["type"] == "artifact"));
+        }
+    }
+    // Whole-book placement and its answer are unchanged: a non-speaker constraint is
+    // still refused as unsupported there.
+    let mut whole = Store::new();
+    let reading = book.reading_book(&mut whole);
+    let r = whole.put(
+        "whisperbook.corrections",
+        &json!({"schema_id":"whisperbook.corrections","schema_version":1,"corrections":[entry("text")]}),
+    );
+    assert_eq!(
+        code(&whole.try_call(
+            "cast.segment",
+            json!({"reading_book":reading,"chapter_id":"c","constraints":r}),
+            WHOLE
+        )),
+        "unsupported"
+    );
+}
+
+// ---------------------------------------------------------------- reconcile, describe, excerpts
+
+/// `cast.reconcile` writes `mention_sets` in ascending digest order whatever the order
+/// of the request, and the output does not depend on that order at all.
+#[test]
+fn reconcile_orders_mention_sets_by_digest_whatever_the_request_order() {
+    let mut store = Store::new();
+    let granted = put_fixtures(
+        &mut store,
+        &[
+            "chapter_slice",
+            "segmentation",
+            "mentions",
+            "ch2_chapter_slice",
+            "ch2_segmentation",
+            "ch2_mentions",
+        ],
+    );
+    let (ch1, ch2) = (granted[2].clone(), granted[5].clone());
+    assert!(ch1.sha256 < ch2.sha256, "fixture digests ascend");
+    let mut outputs = vec![];
+    for sets in [
+        vec![ch1.clone(), ch2.clone()],
+        vec![ch2.clone(), ch1.clone()],
+        vec![ch2.clone(), ch1.clone(), ch2.clone()],
+    ] {
+        let (r, v) = store.call("cast.reconcile", json!({"mention_sets":sets}), WHOLE);
+        let listed: Vec<String> = v["mention_sets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["sha256"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(listed, [ch1.sha256.clone(), ch2.sha256.clone()]);
+        outputs.push((r.clone(), store.bytes(&r)));
+    }
+    assert!(outputs.windows(2).all(|w| w[0] == w[1]));
+}
+
+/// `cast.describe` reads version 2 mentions: the evidence of a slice-mode candidate
+/// proposal, with the closure of the proposal granted.
+#[test]
+fn describe_reads_the_contract_candidates_and_their_version_2_mentions() {
+    let mut store = Store::new();
+    let granted = put_fixtures(
+        &mut store,
+        &[
+            "chapter_slice",
+            "segmentation",
+            "mentions",
+            "ch2_chapter_slice",
+            "ch2_segmentation",
+            "ch2_mentions",
+            "cast_candidates",
+        ],
+    );
+    let (_, sheet) = store.call(
+        "cast.describe",
+        json!({"cast_candidates":granted[6],"candidate_id":"c-mathilde"}),
+        WHOLE,
+    );
+    assert_eq!(sheet["evidence"], json!(["m1", "m2"]));
+    assert!(sheet["description"].as_str().unwrap().contains("Mathilde"));
+    // A candidate the proposal does not hold is refused.
+    assert_eq!(
+        code(&store.try_call(
+            "cast.describe",
+            json!({"cast_candidates":granted[6],"candidate_id":"nobody"}),
+            WHOLE
+        )),
+        "invalid_input"
+    );
+}
+
+/// A context excerpt contains no block of the analysed slice: invalid_input, naming the
+/// block, for every operation that takes a slice.
+#[test]
+fn a_context_excerpt_holding_an_analysed_block_is_invalid_input() {
+    let mut store = Store::new();
+    let granted = put_fixtures(
+        &mut store,
+        &[
+            "chapter_slice",
+            "segmentation",
+            "mentions",
+            "ch2_chapter_slice",
+            "ch2_segmentation",
+            "ch2_mentions",
+            "cast_candidates",
+            "excerpt",
+        ],
+    );
+    // The contract's excerpt holds b4 and b5 of chapter 1: fine for chapter 2, and a
+    // repeat of analysed blocks for chapter 1.
+    let (slice1, seg1, cast, excerpt) = (&granted[0], &granted[1], &granted[6], &granted[7]);
+    for (op, payload) in [
+        (
+            "cast.segment",
+            json!({"chapter_slice":slice1,"chapter_id":"ch1","context":[excerpt]}),
+        ),
+        (
+            "cast.mentions",
+            json!({"chapter_slice":slice1,"segmentation":seg1,"context":[excerpt]}),
+        ),
+        (
+            "cast.attribute",
+            json!({"chapter_slice":slice1,"segmentation":seg1,"cast_candidates":cast,"context":[excerpt]}),
+        ),
+    ] {
+        let outcome = store.try_call(op, payload, SLICE);
+        assert_eq!(code(&outcome), "invalid_input", "{op}");
+        assert_eq!(
+            outcome.terminal()["error"]["message"],
+            "invalid_input: context excerpt contains block b4 of the analysed chapter_slice",
+            "{op}"
+        );
+        assert!(!outcome.events.iter().any(|e| e.body["type"] == "artifact"));
+    }
+    let (slice2, seg2) = (&granted[3], &granted[4]);
+    let outcome = store.try_call(
+        "cast.mentions",
+        json!({"chapter_slice":slice2,"segmentation":seg2,"context":[excerpt]}),
+        SLICE,
+    );
+    assert_eq!(code(&outcome), "completed");
+}
+
+// ---------------------------------------------------------------- answer with events
+
+struct Cli {
+    success: bool,
+    events: Vec<Value>,
+    stdout: String,
+    stderr: String,
+}
+fn run_cli(store: &std::path::Path, stdin: &[u8]) -> Cli {
+    use std::io::Write;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_whisperbook-cast"))
+        .args(["execute", "--store"])
+        .arg(store)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The binary stops reading at its size limit: a broken pipe on a large input is fine.
+    let _ = child.stdin.take().unwrap().write_all(stdin);
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    Cli {
+        success: out.status.success(),
+        events: stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect(),
+        stdout,
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+/// The answer to any readable request: events only on stdout, sequences from zero, exactly
+/// one terminal event, and it is the failure expected.
+fn assert_terminal_failure(cli: &Cli, expected: &str) {
+    assert!(
+        cli.success,
+        "exit status with events must be 0: {}",
+        cli.stderr
+    );
+    assert!(cli.stderr.is_empty(), "{}", cli.stderr);
+    assert!(!cli.events.is_empty(), "no event at all");
+    for (n, e) in cli.events.iter().enumerate() {
+        assert_eq!(e["sequence"], n as u64, "{e}");
+        assert_eq!(e["execution_id"], "exec-1");
+        assert_eq!(e["attempt_id"], "att-1");
+        let terminal = matches!(
+            e["type"].as_str(),
+            Some("completed" | "failed" | "cancelled")
+        );
+        assert_eq!(terminal, n == cli.events.len() - 1, "{e}");
+        assert_ne!(e["type"], "artifact");
+    }
+    let last = cli.events.last().unwrap();
+    assert_eq!(last["type"], "failed", "{last}");
+    assert_eq!(last["error"]["code"], expected, "{last}");
+    assert!(last["error"]["message"].as_str().is_some());
+    assert!(last["error"]["retryable"].is_boolean());
+}
+fn aref(schema: &str, version: u32, fill: char, byte_length: u64) -> Value {
+    json!({"schema_id":schema,"schema_version":version,"sha256":fill.to_string().repeat(64),"media_type":"application/json","byte_length":byte_length})
+}
+fn invocation_of(operation: &str, payload: Value, grants: Vec<Value>, features: &[&str]) -> Value {
+    json!({"execution_id":"exec-1","attempt_id":"att-1","request":{"operation_id":operation,"operation_version":1,"payload":payload,"input_artifacts":grants,"required_features":features,"execution_profile":{"profile_id":"default","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":[],"settings":{}}}})
+}
+fn answer_to(dir: &std::path::Path, request: &Value) -> Cli {
+    run_cli(dir, &serde_json::to_vec(request).unwrap())
+}
+
+/// An artifact version the reader does not advertise is `unsupported`, decided from the
+/// reference before any byte is read (the store here holds no objects at all), and the
+/// answer is a terminal `failed` event, never a bare process error.
+#[test]
+fn an_unadvertised_artifact_version_is_a_failed_event_not_a_process_exit() {
+    let store = Store::new();
+    let book2 = aref("whisperbook.reading_book", 2, 'a', 10);
+    let slice = aref("whisperbook.chapter_slice", 1, 'b', 10);
+    let seg1 = aref("whisperbook.segmentation", 1, 'c', 10);
+    let seg2 = aref("whisperbook.segmentation", 2, 'c', 10);
+    let candidates = aref("whisperbook.cast_candidates", 1, 'd', 10);
+    let cases = [
+        (
+            "cast.segment",
+            json!({"reading_book":book2,"chapter_id":"ch1"}),
+            vec![book2.clone()],
+            vec![],
+        ),
+        (
+            "cast.mentions",
+            json!({"reading_book":book2,"segmentation":seg1}),
+            vec![book2.clone(), seg1.clone()],
+            vec![],
+        ),
+        (
+            "cast.attribute",
+            json!({"reading_book":book2,"segmentation":seg1,"cast_candidates":candidates}),
+            vec![book2.clone(), seg1.clone()],
+            vec![],
+        ),
+        // The same refusal in slice mode, and for every other version no reader has.
+        (
+            "cast.segment",
+            json!({"chapter_slice":aref("whisperbook.chapter_slice",2,'b',10),"chapter_id":"ch1"}),
+            vec![],
+            vec![FEATURE],
+        ),
+        (
+            "cast.mentions",
+            json!({"chapter_slice":slice,"segmentation":aref("whisperbook.segmentation",3,'c',10)}),
+            vec![slice.clone()],
+            vec![FEATURE],
+        ),
+        (
+            "cast.reconcile",
+            json!({"mention_sets":[aref("whisperbook.mentions",3,'e',10)]}),
+            vec![],
+            vec![],
+        ),
+        (
+            "cast.describe",
+            json!({"cast_candidates":aref("whisperbook.cast_candidates",2,'f',10),"candidate_id":"c"}),
+            vec![],
+            vec![],
+        ),
+        (
+            "cast.mentions",
+            json!({"chapter_slice":slice,"segmentation":seg2,"context":[aref("whisperbook.script",2,'9',10)]}),
+            vec![slice.clone(), seg2.clone()],
+            vec![FEATURE],
+        ),
+    ];
+    for (op, payload, grants, features) in cases {
+        let cli = answer_to(
+            store.dir.path(),
+            &invocation_of(op, payload, grants, &features),
+        );
+        assert_terminal_failure(&cli, "unsupported");
+        assert_eq!(cli.events.len(), 2, "{}", cli.stdout);
+    }
+    // A version this reader never opens is not an error: a grant that is not dereferenced
+    // is ignored, here an extra version-2 book beside a slice request.
+    let mut s = Store::new();
+    put_fixtures(&mut s, &["chapter_slice"]);
+    let mut request = serde_json::to_value(patched(fixture("cast.segment"))).unwrap();
+    request["request"]["input_artifacts"]
+        .as_array_mut()
+        .unwrap()
+        .push(book2);
+    let cli = answer_to(s.dir.path(), &request);
+    assert!(cli.success);
+    assert_eq!(cli.events.last().unwrap()["type"], "completed");
+}
+
+#[test]
+fn every_request_with_ids_ends_in_a_terminal_failed_event() {
+    let store = Store::new();
+    let dir = store.dir.path();
+    let run = |text: &str| run_cli(dir, text.as_bytes());
+    // Not decodable as an invocation, but carrying both ids (in either order).
+    assert_terminal_failure(
+        &run(r#"{"execution_id":"exec-1","attempt_id":"att-1","request":5}"#),
+        "invalid_input",
+    );
+    assert_terminal_failure(
+        &run(r#"{"attempt_id":"att-1","execution_id":"exec-1","surprise":true,"request":{}}"#),
+        "invalid_input",
+    );
+    // Ids first, then text that is not JSON at all.
+    assert_terminal_failure(
+        &run(r#"{"attempt_id":"att-1","execution_id":"exec-1","request":{{{"#),
+        "invalid_input",
+    );
+    // A payload that violates its operation's schema.
+    let request = invocation_of("cast.segment", json!({"chapter_id":"ch1"}), vec![], &[]);
+    assert_terminal_failure(&answer_to(dir, &request), "invalid_input");
+    // A slice request that omits the feature token the request schema requires: invalid_input,
+    // even beside a feature this processor does not implement.
+    let slice = aref("whisperbook.chapter_slice", 1, 'b', 10);
+    let seg = aref("whisperbook.segmentation", 2, 'c', 10);
+    let candidates = aref("whisperbook.cast_candidates", 1, 'd', 10);
+    for (operation, payload) in [
+        (
+            "cast.segment",
+            json!({"chapter_slice":slice,"chapter_id":"ch1"}),
+        ),
+        (
+            "cast.mentions",
+            json!({"chapter_slice":slice,"segmentation":seg}),
+        ),
+        (
+            "cast.attribute",
+            json!({"chapter_slice":slice,"segmentation":seg,"cast_candidates":candidates}),
+        ),
+    ] {
+        for features in [vec![], vec!["future.semantic_transform"]] {
+            let request = invocation_of(operation, payload.clone(), vec![slice.clone()], &features);
+            assert_terminal_failure(&answer_to(dir, &request), "invalid_input");
+        }
+    }
+    // Grants that cannot be opened: a malformed digest, too many.
+    let mut bad = aref("whisperbook.chapter_slice", 1, 'b', 10);
+    bad["sha256"] = json!("not-a-digest");
+    let request = invocation_of(
+        "cast.segment",
+        json!({"chapter_slice":bad,"chapter_id":"ch1"}),
+        vec![bad.clone()],
+        &[FEATURE],
+    );
+    assert_terminal_failure(&answer_to(dir, &request), "invalid_input");
+    let many: Vec<Value> = (0..1025)
+        .map(|n| {
+            let mut r = aref("whisperbook.chapter_slice", 1, 'b', 10);
+            r["sha256"] = json!(format!("{n:064x}"));
+            r
+        })
+        .collect();
+    let request = invocation_of(
+        "cast.segment",
+        json!({"chapter_slice":many[0],"chapter_id":"ch1"}),
+        many,
+        &[FEATURE],
+    );
+    assert_terminal_failure(&answer_to(dir, &request), "resource_exhausted");
+    // A granted object that is not in the store.
+    let request = invocation_of(
+        "cast.segment",
+        json!({"chapter_slice":slice,"chapter_id":"ch1"}),
+        vec![slice.clone()],
+        &[FEATURE],
+    );
+    assert_terminal_failure(&answer_to(dir, &request), "unavailable");
+    // An operation this adapter does not implement, and an operation version it does not.
+    let request = invocation_of("voice.prepare", json!({}), vec![], &[]);
+    assert_terminal_failure(&answer_to(dir, &request), "unsupported");
+    let mut request = invocation_of("cast.segment", json!({}), vec![], &[]);
+    request["request"]["operation_version"] = json!(2);
+    assert_terminal_failure(&answer_to(dir, &request), "unsupported");
+    // Over the size limit, with its ids first.
+    let mut big = String::from(r#"{"attempt_id":"att-1","execution_id":"exec-1","padding":""#);
+    big.push_str(&"x".repeat(5 * 1024 * 1024));
+    big.push_str(r#""}"#);
+    assert_terminal_failure(&run(&big), "resource_exhausted");
+    // A store that cannot be opened.
+    let file = dir.join("not-a-directory");
+    std::fs::write(&file, b"x").unwrap();
+    let request = invocation_of("cast.segment", json!({"chapter_id":"c"}), vec![], &[]);
+    assert_terminal_failure(&answer_to(&file, &request), "unavailable");
+}
+
+/// Input that names no execution and attempt has nobody to answer: the only bare exit.
+#[test]
+fn input_without_ids_is_the_only_bare_process_error() {
+    let store = Store::new();
+    for text in [
+        "",
+        "not json",
+        "[]",
+        r#"{"request":{}}"#,
+        r#"{"execution_id":"e"}"#,
+    ] {
+        let cli = run_cli(store.dir.path(), text.as_bytes());
+        assert!(!cli.success, "{text}");
+        assert!(cli.stdout.is_empty(), "{text}");
+        assert!(!cli.stderr.is_empty(), "{text}");
+    }
 }
 
 // ---------------------------------------------------------------- whole-book bytes

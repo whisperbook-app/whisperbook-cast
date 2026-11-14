@@ -1,0 +1,31 @@
+{
+  "schema_id": "whisperbook.mentions",
+  "schema_version": 2,
+  "chapter_slice": {
+    "schema_id": "whisperbook.chapter_slice",
+    "schema_version": 1,
+    "sha256": "e437e584bf2f12960269c968be3f29b8d758c0154bc25842b17b67410c6d274f",
+    "media_type": "application/json",
+    "byte_length": 231
+  },
+  "segmentation": {
+    "schema_id": "whisperbook.segmentation",
+    "schema_version": 2,
+    "sha256": "0bdec24a402ff064bbcdddc3bb66feb3918b5c6e92abc5df3f16c066d1471f2e",
+    "media_type": "application/json",
+    "byte_length": 375
+  },
+  "chapter_id": "ch2",
+  "mentions": [
+    {
+      "mention_id": "m1",
+      "block_id": "b6",
+      "range": {
+        "start": 0,
+        "end": 8
+      },
+      "text": "Mathilde",
+      "kind": "name"
+    }
+  ]
+}

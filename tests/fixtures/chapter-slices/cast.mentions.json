@@ -8,32 +8,32 @@
       "chapter_slice": {
         "schema_id": "whisperbook.chapter_slice",
         "schema_version": 1,
-        "sha256": "e68bd0570b77e3136b1272ed43552aa316765e137ff0d0c42003a512ba537312",
+        "sha256": "6729f74a8cda6eee0ba55ebb4e950c487067df77d327b3724ef1dc94d9d74378",
         "media_type": "application/json",
-        "byte_length": 541
+        "byte_length": 782
       },
       "segmentation": {
         "schema_id": "whisperbook.segmentation",
         "schema_version": 2,
-        "sha256": "ca96868c7d423042557a1ab91c35fe905388922a838b33ed0a86115978999565",
+        "sha256": "52d9f895d8670b11b065b82adb826b0f76a46921a985d6b38cad0ffe2ddd86f7",
         "media_type": "application/json",
-        "byte_length": 695
+        "byte_length": 777
       }
     },
     "input_artifacts": [
       {
         "schema_id": "whisperbook.chapter_slice",
         "schema_version": 1,
-        "sha256": "e68bd0570b77e3136b1272ed43552aa316765e137ff0d0c42003a512ba537312",
+        "sha256": "6729f74a8cda6eee0ba55ebb4e950c487067df77d327b3724ef1dc94d9d74378",
         "media_type": "application/json",
-        "byte_length": 541
+        "byte_length": 782
       },
       {
         "schema_id": "whisperbook.segmentation",
         "schema_version": 2,
-        "sha256": "ca96868c7d423042557a1ab91c35fe905388922a838b33ed0a86115978999565",
+        "sha256": "52d9f895d8670b11b065b82adb826b0f76a46921a985d6b38cad0ffe2ddd86f7",
         "media_type": "application/json",
-        "byte_length": 695
+        "byte_length": 777
       }
     ],
     "required_features": [
@@ -41,8 +41,8 @@
     ],
     "execution_profile": {
       "profile_id": "default",
-      "adapter_id": "example-adapter",
-      "adapter_version": "0.1.0",
+      "adapter_id": "example-cast",
+      "adapter_version": "0.2.0",
       "model_assets": [],
       "settings": {}
     }

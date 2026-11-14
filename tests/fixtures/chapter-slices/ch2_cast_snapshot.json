@@ -1,0 +1,28 @@
+{
+  "schema_id": "whisperbook.cast_snapshot",
+  "schema_version": 1,
+  "revision_id": "cast-3",
+  "characters": [
+    {
+      "logical_character_id": "lc-mathilde",
+      "labels": [
+        "Mathilde"
+      ],
+      "anchors": []
+    }
+  ],
+  "bindings": [
+    {
+      "candidate_id": "c-mathilde",
+      "logical_character_id": "lc-mathilde",
+      "cast_candidates": {
+        "schema_id": "whisperbook.cast_candidates",
+        "schema_version": 1,
+        "sha256": "21fc38476ce5e385a90d735a284aa688b9d4245c7ac3d1966a9cfa1d8f93e0a6",
+        "media_type": "application/json",
+        "byte_length": 1236
+      }
+    }
+  ],
+  "redirects": []
+}

@@ -1,0 +1,41 @@
+{
+  "schema_id": "whisperbook.mentions",
+  "schema_version": 2,
+  "chapter_slice": {
+    "schema_id": "whisperbook.chapter_slice",
+    "schema_version": 1,
+    "sha256": "6729f74a8cda6eee0ba55ebb4e950c487067df77d327b3724ef1dc94d9d74378",
+    "media_type": "application/json",
+    "byte_length": 782
+  },
+  "segmentation": {
+    "schema_id": "whisperbook.segmentation",
+    "schema_version": 2,
+    "sha256": "52d9f895d8670b11b065b82adb826b0f76a46921a985d6b38cad0ffe2ddd86f7",
+    "media_type": "application/json",
+    "byte_length": 777
+  },
+  "chapter_id": "ch1",
+  "mentions": [
+    {
+      "mention_id": "m1",
+      "block_id": "b2",
+      "range": {
+        "start": 53,
+        "end": 57
+      },
+      "text": "Hugo",
+      "kind": "name"
+    },
+    {
+      "mention_id": "m2",
+      "block_id": "b4",
+      "range": {
+        "start": 0,
+        "end": 8
+      },
+      "text": "Mathilde",
+      "kind": "name"
+    }
+  ]
+}

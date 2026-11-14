@@ -8,6 +8,7 @@ mod rules;
 mod store;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 pub use store::ExecutionContext;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -224,9 +225,10 @@ const WHOLE_BOOK_SCHEMAS: [&str; 4] = [
 ];
 /// One chapter, or a contiguous run of its blocks, projected from a reading book
 /// (`whisperbook.chapter_slice` version 1). It names no parent book, so its digest
-/// depends only on the text it carries. Top-level extension fields are tolerated like
-/// every other artifact; blocks are closed.
+/// depends only on the text it carries. Unlike other artifacts it is closed: the schema
+/// admits no unknown top-level field, and neither does this reader.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChapterSlice {
     pub schema_id: String,
     pub schema_version: u32,
@@ -263,7 +265,7 @@ impl ChapterSlice {
         if self.chapter_id.is_empty() || self.language.is_empty() {
             return bad("chapter_slice needs chapter_id and language");
         }
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = HashSet::new();
         for b in &self.blocks {
             if b.block_id.is_empty() || !ids.insert(&b.block_id) {
                 return bad("chapter_slice block_id is empty or duplicated");
@@ -489,37 +491,121 @@ pub struct Event {
     pub body: Value,
 }
 
-pub fn describe() -> Value {
+/// Operations implemented by this adapter, in the order `describe` lists them.
+const OPERATIONS: [&str; 5] = [
+    "cast.segment",
+    "cast.mentions",
+    "cast.reconcile",
+    "cast.attribute",
+    "cast.describe",
+];
+/// Exact language tags of every operation and of every profile entry. Tags compare
+/// ASCII case-insensitively, with no prefix or region fallback.
+const OPERATION_LANGUAGES: [&str; 5] = ["en", "fr", "en-US", "en-GB", "fr-FR"];
+const RULE_FEATURE: &str = "en-fr-rule-baseline";
+const NEURAL_FEATURE: &str = "offline-neural-attribution";
+/// Capability only, never required: the operation accepts grants of its dereferenced set.
+const DEREFERENCED_FEATURE: &str = "grants.dereferenced.v1";
+
+pub(crate) fn language_supported(tag: &str) -> bool {
+    OPERATION_LANGUAGES
+        .iter()
+        .any(|advertised| advertised.eq_ignore_ascii_case(tag))
+}
+
+/// The artifact versions an operation reads: every kind its dereferenced set can contain
+/// (payload references, mention sets, and for the closure operations what the mentions
+/// name). reading_book version 2 (block language) is not implemented and not advertised.
+fn input_versions(operation_id: &str) -> Vec<(&'static str, Vec<u32>)> {
     let book = ("reading_book", vec![1]);
     let slice = ("chapter_slice", vec![1]);
     let segmentation = ("segmentation", vec![1, 2]);
     let mentions = ("mentions", vec![1, 2]);
-    let operations = [
-        ("cast.segment",vec![slice.clone(),book.clone()],("segmentation",vec![1,2])),
-        ("cast.mentions",vec![slice.clone(),book.clone(),segmentation.clone()],("mentions",vec![1,2])),
-        ("cast.reconcile",vec![mentions.clone(),("cast_snapshot",vec![1]),("corrections",vec![1])],("cast_candidates",vec![1])),
-        ("cast.attribute",vec![slice,book,segmentation,("cast_candidates",vec![1]),("corrections",vec![1]),("cast_snapshot",vec![1]),("attribution",vec![1,2])],("attribution",vec![1,2])),
-        ("cast.describe",vec![("cast_candidates",vec![1]),mentions],("character_sheet",vec![1]))
-    ].into_iter().map(|(operation_id,inputs,output)| json!({
-        "operation_id":operation_id,"operation_versions":[1],
-        "input_schema_versions":inputs.into_iter().map(|(s,v)|json!({"schema_id":format!("whisperbook.{s}"),"versions":v})).collect::<Vec<_>>(),
-        "output_schema_versions":[{"schema_id":format!("whisperbook.{}",output.0),"versions":output.1}],
-        "features":operation_features(operation_id),"languages":["en","fr","en-US","en-GB","fr-FR"],"media_types":["application/json"],
-        "profiles":[{"profile_id":"default","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":[],"settings":{}},{"profile_id":"rules-en-fr-v1","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":[],"settings":{}},{"profile_id":neural::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":[neural::model_ref()],"settings":{}}]
-    })).collect::<Vec<_>>();
+    let corrections = ("corrections", vec![1]);
+    let snapshot = ("cast_snapshot", vec![1]);
+    match operation_id {
+        "cast.segment" => vec![slice, book, corrections],
+        "cast.mentions" => vec![slice, book, segmentation, corrections],
+        "cast.reconcile" => vec![mentions, snapshot, corrections, slice, book, segmentation],
+        "cast.attribute" => vec![
+            slice,
+            book,
+            segmentation,
+            mentions,
+            ("cast_candidates", vec![1]),
+            snapshot,
+            corrections,
+            ("attribution", vec![1, 2]),
+        ],
+        "cast.describe" => vec![
+            ("cast_candidates", vec![1]),
+            mentions,
+            snapshot,
+            corrections,
+            slice,
+            book,
+            segmentation,
+        ],
+        _ => vec![],
+    }
+}
+fn output_versions(operation_id: &str) -> (&'static str, Vec<u32>) {
+    match operation_id {
+        "cast.segment" => ("segmentation", vec![1, 2]),
+        "cast.mentions" => ("mentions", vec![1, 2]),
+        "cast.reconcile" => ("cast_candidates", vec![1]),
+        "cast.attribute" => ("attribution", vec![1, 2]),
+        _ => ("character_sheet", vec![1]),
+    }
+}
+/// Whether a reference's version is one the operation advertises. A kind the operation
+/// does not list is version 1 only.
+fn advertised_input_version(operation_id: &str, r: &ArtifactRef) -> bool {
+    let listed = input_versions(operation_id);
+    match listed
+        .iter()
+        .find(|(name, _)| format!("whisperbook.{name}") == r.schema_id)
+    {
+        Some((_, versions)) => versions.contains(&r.schema_version),
+        None => r.schema_version == 1,
+    }
+}
+
+pub fn describe() -> Value {
+    let operations = OPERATIONS.into_iter().map(|operation_id| {
+        let output = output_versions(operation_id);
+        let profile = |profile_id: &str, model_assets: Vec<ArtifactRef>| json!({"profile_id":profile_id,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":model_assets,"settings":{},"languages":OPERATION_LANGUAGES,"features":profile_features(operation_id,profile_id)});
+        json!({
+            "operation_id":operation_id,"operation_versions":[1],
+            "input_schema_versions":input_versions(operation_id).into_iter().map(|(s,v)|json!({"schema_id":format!("whisperbook.{s}"),"versions":v})).collect::<Vec<_>>(),
+            "output_schema_versions":[{"schema_id":format!("whisperbook.{}",output.0),"versions":output.1}],
+            "features":operation_features(operation_id),"languages":OPERATION_LANGUAGES,"media_types":["application/json"],
+            "profiles":[profile("default",vec![]),profile("rules-en-fr-v1",vec![]),profile(neural::PROFILE,vec![neural::model_ref()])]
+        })
+    }).collect::<Vec<_>>();
     json!({"wire_version":"1.2.0","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","operations":operations,"diagnostic":false})
 }
 
 /// Features an operation can honour; a required feature outside this list is `unsupported`.
 fn operation_features(operation_id: &str) -> Vec<&'static str> {
-    let mut features = vec!["en-fr-rule-baseline"];
+    let mut features = vec![RULE_FEATURE];
     if operation_id == "cast.attribute" {
-        features.push("offline-neural-attribution");
+        features.push(NEURAL_FEATURE);
     }
     if is_analysis_operation(operation_id) {
         features.push(CHAPTER_SLICE_FEATURE);
     }
+    features.push(DEREFERENCED_FEATURE);
     features
+}
+/// The features one profile entry honours: the operation's, except that neural attribution
+/// belongs to the neural entry alone. A host infers support only from this list, and a
+/// request requiring a feature outside it is `unsupported`.
+fn profile_features(operation_id: &str, profile_id: &str) -> Vec<&'static str> {
+    operation_features(operation_id)
+        .into_iter()
+        .filter(|f| *f != NEURAL_FEATURE || profile_id == neural::PROFILE)
+        .collect()
 }
 /// The operations that accept either a whole book or a chapter slice.
 fn is_analysis_operation(operation_id: &str) -> bool {
@@ -562,6 +648,18 @@ pub fn execute(invocation: &Invocation, context: &ExecutionContext) -> Vec<Event
         }
     }
     events
+}
+/// The answer to a request that was refused before `execute` could run it: one terminal
+/// `failed` event carrying the typed error. A process never exits without an event once an
+/// Invocation has been read.
+pub fn refusal(execution_id: &str, attempt_id: &str, error: Error) -> Vec<Event> {
+    let error = wire_error(error);
+    vec![Event {
+        execution_id: execution_id.into(),
+        attempt_id: attempt_id.into(),
+        sequence: 0,
+        body: json!({"type":"failed","error":error}),
+    }]
 }
 fn wire_error(error: Error) -> Error {
     let code = match error.code.as_str() {
@@ -620,28 +718,64 @@ fn read<T: serde::de::DeserializeOwned>(
     }
     decode(ctx.read_json(r)?)
 }
+/// A request payload decoded into its operation's closed structure. The bool is slice mode.
+enum Parsed {
+    Segment(SegmentPayload, bool),
+    Mentions(MentionsPayload, bool),
+    Reconcile(ReconcilePayload),
+    Attribute(Box<AttributePayload>, bool),
+    Describe(DescribePayload),
+}
+impl Parsed {
+    /// The request-schema rules, checked before anything is read: closed payload objects,
+    /// exactly one of `reading_book` and `chapter_slice`, the feature a slice requires, and
+    /// no whole-book artifact in slice-mode context. Violations are `invalid_input`.
+    fn from_request(req: &Request) -> Result<Self, Error> {
+        Ok(match req.operation_id.as_str() {
+            "cast.segment" => {
+                let (p, slice) = analysis_payload(req)?;
+                Self::Segment(p, slice)
+            }
+            "cast.mentions" => {
+                let (p, slice) = analysis_payload(req)?;
+                Self::Mentions(p, slice)
+            }
+            "cast.attribute" => {
+                let (p, slice) = analysis_payload(req)?;
+                Self::Attribute(Box::new(p), slice)
+            }
+            "cast.reconcile" => Self::Reconcile(decode(req.payload.clone())?),
+            "cast.describe" => Self::Describe(decode(req.payload.clone())?),
+            _ => {
+                return Err(Error::new(
+                    "unsupported",
+                    "operation not implemented by cast",
+                ))
+            }
+        })
+    }
+    /// Whole-book analysis, `cast.reconcile` and `cast.describe` dereference the transitive
+    /// closure of their payload references; only slice mode reads less.
+    fn dereferences_closure(&self) -> bool {
+        !matches!(
+            self,
+            Self::Segment(_, true) | Self::Mentions(_, true) | Self::Attribute(_, true)
+        )
+    }
+}
 fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>), Error> {
     ctx.check()?;
     if req.operation_version != 1 {
         return Err(Error::new("unsupported", "unsupported operation version"));
     }
-    if req.input_artifacts != ctx.grants() {
-        return Err(Error::new(
-            "artifact_access_denied",
-            "context grants differ from invocation",
-        ));
-    }
-    let features = operation_features(&req.operation_id);
-    if req.required_features.iter().any(|s| {
-        !(s == "en-fr-rule-baseline"
-            || s == "offline-neural-attribution"
-            || (s == CHAPTER_SLICE_FEATURE && features.contains(&CHAPTER_SLICE_FEATURE)))
-    }) {
+    if !OPERATIONS.contains(&req.operation_id.as_str()) {
         return Err(Error::new(
             "unsupported",
-            "required feature is not implemented",
+            "operation not implemented by cast",
         ));
     }
+    // The request schema is checked first; everything after it is negotiation.
+    let parsed = Parsed::from_request(req)?;
     let p = &req.execution_profile;
     if p.profile_id == "neural-qwen3-4b-instruct-q4-v2" {
         return Err(Error::new("unsupported", "neural v2 is retired in adapter 1.0.0; explicitly choose the v3 profile to produce a new proposal. Existing accepted identities are not changed."));
@@ -658,6 +792,41 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
             "unsupported execution profile, model assets, or settings",
         ));
     }
+    // A feature is honoured only if the selected profile entry lists it.
+    let honoured = profile_features(&req.operation_id, &p.profile_id);
+    if let Some(feature) = req
+        .required_features
+        .iter()
+        .find(|f| !honoured.contains(&f.as_str()))
+    {
+        return Err(Error::new(
+            "unsupported",
+            format!(
+                "required feature {feature} is not honoured by this operation and profile entry"
+            ),
+        ));
+    }
+    // Decided from the reference, before any byte is read.
+    let mut refs = vec![];
+    store::nested_refs(&req.payload, &mut refs)?;
+    if let Some(r) = refs
+        .iter()
+        .find(|r| !advertised_input_version(&req.operation_id, r))
+    {
+        return Err(Error::new(
+            "unsupported",
+            format!(
+                "{} version {} is not an input version of {}",
+                r.schema_id, r.schema_version, req.operation_id
+            ),
+        ));
+    }
+    if req.input_artifacts != ctx.grants() {
+        return Err(Error::new(
+            "artifact_access_denied",
+            "context grants differ from invocation",
+        ));
+    }
     let neural = p.profile_id == neural::PROFILE;
     if neural {
         neural::validate_profile(p)?;
@@ -668,21 +837,14 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
             ));
         }
     }
-    if (!neural || req.operation_id != "cast.attribute")
-        && req
-            .required_features
-            .iter()
-            .any(|f| f == "offline-neural-attribution")
-    {
-        return Err(Error::new(
-            "unsupported",
-            "offline-neural-attribution requires cast.attribute with the neural profile",
-        ));
+    if parsed.dereferences_closure() {
+        for r in &refs {
+            ctx.read_closure(r)?;
+        }
     }
     let mut observations = vec![];
-    let output = match req.operation_id.as_str() {
-        "cast.segment" => {
-            let (p, slice): (SegmentPayload, bool) = analysis_payload(req)?;
+    let output = match parsed {
+        Parsed::Segment(p, slice) => {
             validate_aux(ctx, &p.context, p.constraints.as_ref(), slice)?;
             let book = load_text(ctx, &p.reading_book, slice, &p.context)?;
             let spans = rules::segment(&book, &p.chapter_id)?;
@@ -710,8 +872,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                 )
             }
         }
-        "cast.mentions" => {
-            let (p, slice): (MentionsPayload, bool) = analysis_payload(req)?;
+        Parsed::Mentions(p, slice) => {
             validate_aux(ctx, &p.context, p.constraints.as_ref(), slice)?;
             let book = load_text(ctx, &p.reading_book, slice, &p.context)?;
             let seg = read_segmentation(ctx, &p.segmentation, slice)?;
@@ -743,8 +904,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                 )
             }
         }
-        "cast.reconcile" => {
-            let p: ReconcilePayload = decode(req.payload.clone())?;
+        Parsed::Reconcile(p) => {
             validate_aux(ctx, &p.context, p.corrections.as_ref(), false)?;
             if let Some(r) = &p.accepted_cast {
                 let _: Value = read(ctx, r, "whisperbook.cast_snapshot")?;
@@ -766,8 +926,8 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
             candidates.base_cast = p.accepted_cast;
             ctx.write_json("whisperbook.cast_candidates", &candidates)
         }
-        "cast.attribute" => {
-            let (p, slice): (AttributePayload, bool) = analysis_payload(req)?;
+        Parsed::Attribute(p, slice) => {
+            let p = *p;
             if let Some(r) = &p.accepted_cast {
                 let _: Value = read(ctx, r, "whisperbook.cast_snapshot")?;
             }
@@ -777,7 +937,20 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
             rules::validate_segmentation(&book, &seg, &p.reading_book)?;
             let candidates: Candidates =
                 read(ctx, &p.cast_candidates, "whisperbook.cast_candidates")?;
-            validate_candidates(ctx, &candidates)?;
+            // Slice mode reads the mention sets the candidates name and nothing behind
+            // them: another chapter's slice and segmentation are not part of this request.
+            let sets = if slice {
+                slice_mention_sets(
+                    ctx,
+                    &candidates,
+                    &p.reading_book,
+                    &p.segmentation,
+                    &book,
+                    &seg,
+                )?
+            } else {
+                validate_candidates(ctx, &candidates)?
+            };
             if let (Some(base), Some(accepted)) = (&candidates.base_cast, &p.accepted_cast) {
                 if base != accepted {
                     return Err(Error::new(
@@ -789,7 +962,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
             if let Some(r) = &p.prior_attribution {
                 let _: Value = read(ctx, r, "whisperbook.attribution")?;
             }
-            let scoped = chapter_candidates(ctx, &candidates, &p.reading_book, &seg.chapter_id)?;
+            let scoped = chapter_candidates(&candidates, &sets, &p.reading_book, &seg.chapter_id);
             let mut decisions = if neural {
                 let proposal = neural::attribute(ctx, &book, &seg, &scoped)?;
                 observations = proposal.observations;
@@ -814,7 +987,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                         &book,
                         &seg,
                         &mut decisions,
-                        Placement::Quoted,
+                        Placement::SpanId,
                     )?;
                 } else {
                     preserve_corrections(
@@ -858,14 +1031,13 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                 )
             }
         }
-        "cast.describe" => {
-            let p: DescribePayload = decode(req.payload.clone())?;
+        Parsed::Describe(p) => {
             if let Some(r) = &p.accepted_cast {
                 let _: Value = read(ctx, r, "whisperbook.cast_snapshot")?;
             }
             validate_aux(ctx, &p.context, p.constraints.as_ref(), false)?;
             let cast: Candidates = read(ctx, &p.cast_candidates, "whisperbook.cast_candidates")?;
-            validate_candidates(ctx, &cast)?;
+            let sets = validate_candidates(ctx, &cast)?;
             let candidate = cast
                 .candidates
                 .iter()
@@ -873,7 +1045,12 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                 .ok_or_else(|| Error::new("invalid_request", "candidate_id not found"))?;
             let mut evidence = vec![];
             for e in &candidate.evidence {
-                let set = read_mentions(ctx, &e.mentions)?;
+                let set = sets.get(&e.mentions).ok_or_else(|| {
+                    Error::new(
+                        "invalid_artifact",
+                        "candidate evidence outside mention_sets",
+                    )
+                })?;
                 let m = set
                     .mentions
                     .iter()
@@ -887,10 +1064,6 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
             evidence.dedup();
             ctx.write_json("whisperbook.character_sheet",&CharacterSheet {schema_id:"whisperbook.character_sheet".into(),schema_version:1,cast_candidates:p.cast_candidates,candidate_id:p.candidate_id,description:format!("Mentioned as {}. Gender: unknown. Age: unknown. Identity and voice characteristics require host review.",candidate.labels.join(" / ")),evidence})
         }
-        _ => Err(Error::new(
-            "unsupported",
-            "operation not implemented by cast",
-        )),
     };
     output.map(|artifact| (artifact, observations))
 }
@@ -930,6 +1103,22 @@ fn analysis_payload<T: serde::de::DeserializeOwned>(req: &Request) -> Result<(T,
                 "a chapter_slice payload must require cast.chapter_slice.v1",
             ));
         }
+        if object
+            .get("context")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|r| {
+                    r.get("schema_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| WHOLE_BOOK_SCHEMAS.contains(&id))
+                })
+            })
+        {
+            return Err(Error::new(
+                "invalid_request",
+                "chapter-slice context may not carry reading_book, raw_book, source_snapshot or book_revision",
+            ));
+        }
         let basis = object.remove("chapter_slice").unwrap();
         object.insert("reading_book".into(), basis);
     }
@@ -957,17 +1146,20 @@ fn load_text(
             "the analysed chapter_slice must have extent chapter",
         ));
     }
-    let own: std::collections::HashSet<_> = chapter.blocks.iter().map(|b| &b.block_id).collect();
+    let own: HashSet<_> = chapter.blocks.iter().map(|b| &b.block_id).collect();
     for r in context
         .iter()
         .filter(|r| r.schema_id == "whisperbook.chapter_slice")
     {
         let excerpt: ChapterSlice = read(ctx, r, "whisperbook.chapter_slice")?;
         excerpt.validate()?;
-        if excerpt.blocks.iter().any(|b| own.contains(&b.block_id)) {
+        if let Some(repeated) = excerpt.blocks.iter().find(|b| own.contains(&b.block_id)) {
             return Err(Error::new(
-                "incompatible_inputs",
-                "context slice repeats a block of the analysed chapter",
+                "invalid_input",
+                format!(
+                    "context excerpt contains block {} of the analysed chapter_slice",
+                    repeated.block_id
+                ),
             ));
         }
     }
@@ -1036,16 +1228,6 @@ fn validate_aux(
     constraints: Option<&ArtifactRef>,
     slice: bool,
 ) -> Result<(), Error> {
-    if slice
-        && context
-            .iter()
-            .any(|r| WHOLE_BOOK_SCHEMAS.contains(&r.schema_id.as_str()))
-    {
-        return Err(Error::new(
-            "invalid_request",
-            "chapter-slice context may not carry reading_book, raw_book, source_snapshot or book_revision",
-        ));
-    }
     for r in context {
         ctx.read_json(r)?;
     }
@@ -1059,10 +1241,19 @@ fn validate_aux(
             .iter()
             .any(|c| c.get("kind").and_then(Value::as_str) != Some("speaker"))
         {
-            return Err(Error::new(
-                "unsupported",
-                "cast baseline supports speaker constraints only",
-            ));
+            // Slice-mode constraints carry speaker corrections only; whole-book mode
+            // keeps its original answer.
+            return Err(if slice {
+                Error::new(
+                    "invalid_input",
+                    "slice-mode constraints carry speaker corrections only",
+                )
+            } else {
+                Error::new(
+                    "unsupported",
+                    "cast baseline supports speaker constraints only",
+                )
+            });
         }
     }
     Ok(())
@@ -1072,10 +1263,10 @@ fn validate_aux(
 enum Placement {
     /// Whole-book mode: the anchor's source range must overlap the block's source ranges.
     Anchored,
-    /// Slice mode: a slice carries no source ranges, so only the target span id or the
-    /// anchor quote inside the span places a correction. A quote that places in several
-    /// spans suppresses all of them and applies nothing, exactly as an ambiguous anchor does.
-    Quoted,
+    /// Slice mode: a slice carries no source ranges, so the span whose `span_id` equals the
+    /// correction's `logical_target_id` is the only one it governs. Anchors and quotes are
+    /// carried by value and never place a correction.
+    SpanId,
 }
 fn preserve_corrections(
     ctx: &ExecutionContext,
@@ -1124,7 +1315,7 @@ fn apply_corrections(
     }
     let raw: Option<Value> = match placement {
         Placement::Anchored => Some(read(ctx, &book.raw_book, "whisperbook.raw_book")?),
-        Placement::Quoted => None,
+        Placement::SpanId => None,
     };
     let source = raw.as_ref().and_then(|raw| raw.get("source_snapshot"));
     let entries = corrections
@@ -1156,6 +1347,9 @@ fn apply_corrections(
                 if span.span_id == target {
                     return true;
                 }
+                if placement == Placement::SpanId {
+                    return false;
+                }
                 let block = book
                     .blocks
                     .iter()
@@ -1163,14 +1357,13 @@ fn apply_corrections(
                     .unwrap();
                 !quote.is_empty()
                     && block.text[span.range.start..span.range.end].contains(quote)
-                    && (placement == Placement::Quoted
-                        || (source == anchor_source
-                            && anchor_range.as_ref().is_some_and(|a| {
-                                block
-                                    .source_ranges
-                                    .iter()
-                                    .any(|s| s.start < a.end && a.start < s.end)
-                            })))
+                    && source == anchor_source
+                    && anchor_range.as_ref().is_some_and(|a| {
+                        block
+                            .source_ranges
+                            .iter()
+                            .any(|s| s.start < a.end && a.start < s.end)
+                    })
             })
             .map(|(i, _)| i)
             .collect();
@@ -1225,18 +1418,19 @@ fn validated_mentions(ctx: &ExecutionContext, r: &ArtifactRef) -> Result<Mention
 // Only explicit mention evidence scopes a name cluster to a chapter. Identical
 // labels in another chapter are not proof of the same character.
 fn chapter_candidates(
-    ctx: &ExecutionContext,
     cast: &Candidates,
+    sets: &HashMap<ArtifactRef, Mentions>,
     reading: &ArtifactRef,
     chapter: &str,
-) -> Result<Candidates, Error> {
-    let mut scoped_sets = std::collections::HashSet::new();
-    for reference in &cast.mention_sets {
-        let mentions = read_mentions(ctx, reference)?;
-        if mentions.reading_book == *reading && mentions.chapter_id == chapter {
-            scoped_sets.insert(reference.clone());
-        }
-    }
+) -> Candidates {
+    let scoped_sets: HashSet<_> = cast
+        .mention_sets
+        .iter()
+        .filter(|reference| {
+            sets.get(*reference)
+                .is_some_and(|m| m.reading_book == *reading && m.chapter_id == chapter)
+        })
+        .collect();
     let mut result = cast.clone();
     result.candidates.retain(|candidate| {
         candidate
@@ -1244,14 +1438,48 @@ fn chapter_candidates(
             .iter()
             .any(|e| scoped_sets.contains(&e.mentions))
     });
-    Ok(result)
+    result
 }
-fn validate_candidates(ctx: &ExecutionContext, cast: &Candidates) -> Result<(), Error> {
-    let mut sets = std::collections::HashMap::new();
+/// Reads and fully validates every mention set a candidate proposal names.
+fn validate_candidates(
+    ctx: &ExecutionContext,
+    cast: &Candidates,
+) -> Result<HashMap<ArtifactRef, Mentions>, Error> {
+    let mut sets = HashMap::new();
     for r in &cast.mention_sets {
         sets.insert(r.clone(), validated_mentions(ctx, r)?);
     }
-    let mut ids = std::collections::HashSet::new();
+    validate_candidate_evidence(cast, &sets)?;
+    Ok(sets)
+}
+/// Slice-mode `cast.attribute` dereferences the candidates' mention sets and nothing
+/// behind them, because the sets of other chapters name slices and segmentations that
+/// are not part of the request. The set of the analysed slice is validated against the
+/// slice and segmentation that are; the evidence of the others is checked by value.
+fn slice_mention_sets(
+    ctx: &ExecutionContext,
+    cast: &Candidates,
+    analysed: &ArtifactRef,
+    segmentation: &ArtifactRef,
+    book: &ReadingBook,
+    seg: &Segmentation,
+) -> Result<HashMap<ArtifactRef, Mentions>, Error> {
+    let mut sets = HashMap::new();
+    for r in &cast.mention_sets {
+        let mentions = read_mentions(ctx, r)?;
+        if mentions.reading_book == *analysed && mentions.segmentation == *segmentation {
+            rules::validate_mentions(book, seg, &mentions)?;
+        }
+        sets.insert(r.clone(), mentions);
+    }
+    validate_candidate_evidence(cast, &sets)?;
+    Ok(sets)
+}
+fn validate_candidate_evidence(
+    cast: &Candidates,
+    sets: &HashMap<ArtifactRef, Mentions>,
+) -> Result<(), Error> {
+    let mut ids = HashSet::new();
     for c in &cast.candidates {
         if !ids.insert(&c.candidate_id) || c.labels.is_empty() || c.evidence.is_empty() {
             return Err(Error::new(

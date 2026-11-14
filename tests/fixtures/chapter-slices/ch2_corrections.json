@@ -1,0 +1,29 @@
+{
+  "schema_id": "whisperbook.corrections",
+  "schema_version": 1,
+  "corrections": [
+    {
+      "correction_id": "corr-7",
+      "logical_target_id": "c2-s1",
+      "kind": "speaker",
+      "value": "lc-mathilde",
+      "anchor": {
+        "source_snapshot": {
+          "schema_id": "whisperbook.source_snapshot",
+          "schema_version": 1,
+          "sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+          "media_type": "application/json",
+          "byte_length": 0
+        },
+        "range": {
+          "start": 265,
+          "end": 305
+        },
+        "quote": "Mathilde dormit à Calais sous la pluie.",
+        "prefix": "",
+        "suffix": ""
+      },
+      "made_at": "2026-11-14T10:00:00Z"
+    }
+  ]
+}

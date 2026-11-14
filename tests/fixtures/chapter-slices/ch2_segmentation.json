@@ -1,0 +1,23 @@
+{
+  "schema_id": "whisperbook.segmentation",
+  "schema_version": 2,
+  "chapter_slice": {
+    "schema_id": "whisperbook.chapter_slice",
+    "schema_version": 1,
+    "sha256": "e437e584bf2f12960269c968be3f29b8d758c0154bc25842b17b67410c6d274f",
+    "media_type": "application/json",
+    "byte_length": 231
+  },
+  "chapter_id": "ch2",
+  "spans": [
+    {
+      "span_id": "c2-s1",
+      "block_id": "b6",
+      "range": {
+        "start": 0,
+        "end": 40
+      },
+      "kind": "narration"
+    }
+  ]
+}
