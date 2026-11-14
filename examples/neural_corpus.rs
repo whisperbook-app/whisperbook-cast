@@ -1,6 +1,7 @@
 //! Opt-in semantic development evaluation, independent of host implementations.
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{path::Path, time::Instant};
 use whisperbook_cast::*;
 #[derive(Deserialize)]
@@ -25,8 +26,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() != 3 {
         return Err("usage: neural_corpus MODEL_STORE CORPUS_JSON".into());
     }
-    let corpus: Corpus = serde_json::from_slice(&std::fs::read(Path::new(&args[2]))?)?;
+    let corpus_bytes = std::fs::read(Path::new(&args[2]))?;
+    let corpus: Corpus = serde_json::from_slice(&corpus_bytes)?;
     eprintln!("{}", corpus.purpose);
+    println!(
+        "{}",
+        json!({"evaluation_metadata":{"adapter_version":env!("CARGO_PKG_VERSION"),"model":neural_model_ref(),"configuration":neural_configuration(),"corpus_sha256":format!("{:x}",Sha256::digest(&corpus_bytes)),"purpose":corpus.purpose}})
+    );
     let ctx = ExecutionContext::new(&args[1], vec![neural_model_ref()])?;
     let engine = NeuralEngine { context: &ctx };
     let dummy = ArtifactRef {

@@ -234,6 +234,60 @@ fn classify(
     let raw = i.generate(&prompt, &grammar(&scoped, &evidence, c), OUTPUT)?;
     validate(&raw, &scoped, &evidence, c)
 }
+// Conservative source eligibility, separate from the model's semantic proposal.
+// A bare capitalized name/state never establishes a character. These bounded
+// linguistic classes intentionally trade coverage for reviewable abstention.
+fn source_policy(
+    book: &ReadingBook,
+    segmentation: &Segmentation,
+    candidate: &Candidate,
+) -> Option<&'static str> {
+    let positions = source_positions(book, segmentation);
+    let narration: Vec<_> = positions
+        .iter()
+        .filter_map(|index| {
+            let span = &segmentation.spans[*index];
+            let block = book
+                .blocks
+                .iter()
+                .find(|b| b.block_id == span.block_id)
+                .unwrap();
+            (span.kind == "narration").then_some(&block.text[span.range.start..span.range.end])
+        })
+        .collect();
+    for label in &candidate.labels {
+        let name = regex::escape(label);
+        let naming = "named|called|nommé|nommée|nommés|nommées|appelé|appelée|appelés|appelées";
+        let shared=regex::Regex::new(&format!(r"(?i)\b(?:(?:both|tous\s+deux|toutes\s+deux)\s+(?:{naming})|(?:two|deux|several|plusieurs)\s+(?:(?:different|distinct|différents|différentes)\s+)?(?:people|persons|men|women|children|personnes|hommes|femmes|enfants)\s+(?:{naming}))\s+{name}\b")).unwrap();
+        if narration.iter().any(|text| shared.is_match(text)) {
+            return Some("explicit_shared_name_identity");
+        }
+    }
+    for label in &candidate.labels {
+        if narration.iter().any(|text| {
+            rules::explicit_subjects(text)
+                .iter()
+                .any(|(subject, _)| subject.to_lowercase() == label.to_lowercase())
+        }) {
+            return None;
+        }
+        let name = regex::escape(label);
+        let roles="person|man|woman|boy|girl|child|captain|doctor|brother|sister|mother|father|son|daughter|cat|dog|personne|homme|femme|garçon|fille|enfant|capitaine|médecin|frère|sœur|mère|père|fils|chat|chien";
+        let role=regex::Regex::new(&format!(r"(?im)(?:^|[.!?\n]\s*){name}\s+(?:is|was|est|était|fut)\s+(?:(?:a|an|the|only|young|old|little|small|tall|short|un|une|le|la|seul|seule|jeune|vieux|vieille|petit|petite|grand|grande)\s+){{0,5}}\b(?:{roles})\b")).unwrap();
+        // Person-like bodily/intentional actions; never a list of names or places.
+        let actions = r"nodded|smiled|laughed|sighed|frowned|shrugged|waved|winked|blushed|walked|ran|stood|sat|turned|lifted|greeted|faced|placed|waited|watched|hocha|sourit|rit|soupira|haussa|salua|leva|posa|déposa|attendit|attendait|attendaient|regarda|regardait|regardaient|se\s+retourna|se\s+tourna";
+        let action =
+            regex::Regex::new(&format!(r"(?im)(?:^|[.!?\n]\s*){name}\s+(?:{actions})\b")).unwrap();
+        if narration
+            .iter()
+            .any(|text| role.is_match(text) || action.is_match(text))
+        {
+            return None;
+        }
+    }
+    Some("person_source_not_established")
+}
+
 pub(super) fn filter(
     i: &Inference<'_>,
     b: &ReadingBook,
@@ -256,6 +310,12 @@ pub(super) fn filter(
         let selection = classify(i, b, s, c, batch)?;
         selected.extend(selection.ids);
         warnings.extend(selection.warnings);
+    }
+    for (index, candidate) in c.candidates.iter().enumerate() {
+        if let Some(reason) = source_policy(b, s, candidate) {
+            selected.remove(&index);
+            warnings.push(json!({"code":reason,"severity":"warning","message":format!("Candidate {} is excluded from neural speakers: source does not establish one eligible character identity under the conservative EN/FR source policy. The original name proposal remains available for manual review.",candidate.candidate_id)}));
+        }
     }
     for (index, candidate) in c.candidates.iter().enumerate() {
         if !selected.contains(&index) {
@@ -345,6 +405,27 @@ mod tests {
         assert_eq!(decision.candidate_id.as_deref(), Some("original-idris"));
         assert_eq!(c.candidates.len(), 2);
         assert_eq!(c.candidates[0].candidate_id, "original-mira");
+    }
+    #[test]
+    fn finite_source_policy_requires_person_clues_and_separates_shared_names() {
+        for (language,text,label,expected) in [
+            ("en","Paris was silent.","Paris",Some("person_source_not_established")),
+            ("fr","Paris était silencieux.","Paris",Some("person_source_not_established")),
+            ("en","Two different women, both named Catherine, entered. Catherine said, \"hello\".","Catherine",Some("explicit_shared_name_identity")),
+            ("fr","Deux femmes différentes, toutes deux nommées Catherine, entrèrent. Catherine dit : « bonjour. »","Catherine",Some("explicit_shared_name_identity")),
+            ("en","Paris was the only woman in the room.","Paris",None),
+            ("fr","Paris était la seule femme dans la pièce.","Paris",None),
+            ("en","Nora said to Jules, \"hello\".","Nora",None),
+            ("fr","Nora dit à Jules : « bonjour. »","Nora",None),
+            ("en","Tom nodded.","Tom",None),
+            ("fr","Tom hocha la tête.","Tom",None),
+        ] {
+            let dummy=model_ref();
+            let book=ReadingBook{schema_id:"whisperbook.reading_book".into(),schema_version:1,raw_book:dummy.clone(),source_map:vec![],language:language.into(),chapters:vec![Chapter{chapter_id:"ch".into(),title:"".into(),block_ids:vec!["b".into()]}],blocks:vec![Block{block_id:"b".into(),text:text.into(),role:"narration".into(),source_ranges:vec![]}],coverage:json!({"status":"partial"})};
+            let segmentation=Segmentation{schema_id:"whisperbook.segmentation".into(),schema_version:1,reading_book:dummy,chapter_id:"ch".into(),spans:rules::segment(&book,"ch").unwrap()};
+            let candidate=Candidate{candidate_id:"candidate".into(),labels:vec![label.into()],evidence:vec![]};
+            assert_eq!(source_policy(&book,&segmentation,&candidate),expected,"{text}");
+        }
     }
     #[test]
     fn explicit_shared_identity_abstains_without_rewriting_the_name_proposal() {

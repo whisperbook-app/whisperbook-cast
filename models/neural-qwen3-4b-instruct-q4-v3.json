@@ -48,7 +48,8 @@
       "action_continuation"
     ],
     "evidence_grammar": "complete narration-name anchor first; distinct citations; adjacent grammatical-basis guard; unknown always available",
-    "identity_scope": "reading-book SHA and chapter; duplicate labels are not accepted identity"
+    "identity_scope": "reading-book SHA and chapter; duplicate labels are not accepted identity",
+    "entity_source_policy": "conservative-person-clues-and-shared-name-guard-v1"
   },
   "install": "Store exact GGUF bytes as objects/<sha256> in the host-owned object store and grant the full ArtifactRef. No runtime network or automatic downloads."
 }

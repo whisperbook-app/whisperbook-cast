@@ -440,7 +440,7 @@ fn optional_roles_retain_exact_narration_but_never_propose_characters() {
     let blocks = book["blocks"].as_array_mut().unwrap();
     for (id, role, text) in [
         ("h", "heading", "Alice said, \"a heading\"."),
-        ("n", "note", "Margaret wrote this note."),
+        ("n", "note", "Margaret wrote this note. A second sentence."),
         ("f", "furniture", "Paris, page one."),
     ] {
         blocks.push(json!({"block_id":id,"text":text,"role":role,"source_ranges":[]}));
@@ -463,6 +463,9 @@ fn optional_roles_retain_exact_narration_but_never_propose_characters() {
             .filter(|s| s["block_id"] == block["block_id"])
             .collect();
         assert!(!spans.is_empty());
+        if block["block_id"] == "n" {
+            assert_eq!(spans.len(), 2);
+        }
         assert!(spans.iter().all(|s| s["kind"] == "narration"));
         let text = block["text"].as_str().unwrap();
         let reconstructed: String = spans

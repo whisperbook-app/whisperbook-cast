@@ -294,6 +294,80 @@ unknown ::= "{{\"evidence\":[],\"basis\":\"unknown\",\"speaker\":\"unknown\"}}"
         claims = claims.join("\n")
     )
 }
+fn named_subject(text: &str, candidate: &Candidate) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start().to_lowercase();
+        candidate.labels.iter().any(|label| {
+            line.strip_prefix(&label.to_lowercase())
+                .is_some_and(|rest| {
+                    rest.starts_with(char::is_whitespace)
+                        && !matches!(
+                            rest.split_whitespace().next(),
+                            Some("and" | "or" | "et" | "ou")
+                        )
+                })
+        })
+    })
+}
+fn reporting_antecedent(
+    parsed: &Output,
+    candidate: &Candidate,
+    evidence: &[Evidence<'_>],
+    start: usize,
+    reporting: usize,
+) -> bool {
+    let text = evidence[reporting].text.to_lowercase();
+    let female = regex::Regex::new(r"\b(?:she|elle)\b")
+        .unwrap()
+        .is_match(&text);
+    let male = regex::Regex::new(r"\b(?:he|il)\b").unwrap().is_match(&text);
+    if female == male {
+        return false;
+    }
+    let mut explicit_match = false;
+    for ev in evidence
+        .iter()
+        .filter(|ev| parsed.evidence.contains(&ev.id) && ev.span.kind == "narration")
+    {
+        for label in &candidate.labels {
+            let name = regex::escape(label);
+            let roles=regex::Regex::new(&format!(r"(?im)(?:^|[.!?\n]\s*){name}\s+(?:is|was|est|était|fut)\s+(?:(?:a|an|the|only|young|old|little|small|tall|short|un|une|le|la|seul|seule|jeune|vieux|vieille|petit|petite|grand|grande)\s+){{0,5}}\b(?P<role>woman|girl|mother|sister|daughter|femme|fille|mère|sœur|man|boy|father|brother|son|homme|garçon|père|frère|fils)\b")).unwrap();
+            for captures in roles.captures_iter(ev.text) {
+                let role = captures.name("role").unwrap().as_str().to_lowercase();
+                let is_female = matches!(
+                    role.as_str(),
+                    "woman"
+                        | "girl"
+                        | "mother"
+                        | "sister"
+                        | "daughter"
+                        | "femme"
+                        | "fille"
+                        | "mère"
+                        | "sœur"
+                );
+                if is_female != female {
+                    return false;
+                }
+                explicit_match = true;
+            }
+        }
+    }
+    if explicit_match {
+        return true;
+    }
+    let antecedent = if reporting < start {
+        reporting.checked_sub(1)
+    } else {
+        start.checked_sub(1)
+    };
+    antecedent.is_some_and(|index| {
+        let ev = &evidence[index];
+        ev.span.kind == "narration"
+            && parsed.evidence.contains(&ev.id)
+            && named_subject(ev.text, candidate)
+    })
+}
 fn supports_basis(
     parsed: &Output,
     candidate: &Candidate,
@@ -335,7 +409,7 @@ fn supports_basis(
             "resolved_reporting" => {
                 let verbs="said|asked|replied|whispered|shouted|cried|murmured|added|answered|announced|dit|demanda|répondit|murmura|cria|ajouta|déclara|annonça";
                 let reporting=regex::Regex::new(&format!(r"(?i)(?:\b(?:he|she|they|il|elle|ils|elles)\b[^.!?\n]{{0,80}}\b(?:{verbs})\b|\b(?:{verbs})(?:-t)?-(?:il|elle|ils|elles)\b)")).unwrap();
-                reporting.is_match(ev.text)
+                reporting.is_match(ev.text) && reporting_antecedent(parsed,candidate,evidence,start,index)
             },
             "action_continuation" if index<start => {
                 // A named continuing subject must be grammatically present at the
@@ -830,6 +904,63 @@ mod tests {
         assert!(!supports_basis(&claim, &tom, &evidence, &target));
         evidence[1].text = "Tom watched Alice.";
         assert!(!supports_basis(&claim, &alice, &evidence, &target));
+    }
+    #[test]
+    fn reporting_pronouns_require_a_subject_antecedent_not_a_named_listener() {
+        let named = Span {
+            span_id: "named".into(),
+            block_id: "b".into(),
+            range: Range { start: 0, end: 40 },
+            kind: "narration".into(),
+        };
+        let target = Span {
+            span_id: "target".into(),
+            kind: "dialogue".into(),
+            ..named.clone()
+        };
+        let tag = Span {
+            span_id: "tag".into(),
+            ..named.clone()
+        };
+        let elsa = Candidate {
+            candidate_id: "elsa".into(),
+            labels: vec!["Elsa".into()],
+            evidence: vec![],
+        };
+        let tom = Candidate {
+            candidate_id: "tom".into(),
+            labels: vec!["Tom".into()],
+            evidence: vec![],
+        };
+        for (antecedent, report) in [
+            ("Elsa placed her coat beside Tom.", "she asked."),
+            ("Elsa déposa son manteau près de Tom.", "demanda-t-elle."),
+        ] {
+            let evidence = vec![
+                Evidence {
+                    id: "E0".into(),
+                    span: &named,
+                    text: antecedent,
+                },
+                Evidence {
+                    id: "E1".into(),
+                    span: &target,
+                    text: "hello",
+                },
+                Evidence {
+                    id: "E2".into(),
+                    span: &tag,
+                    text: report,
+                },
+            ];
+            let claim = Output {
+                speaker: "C0".into(),
+                evidence: vec!["E0".into(), "E2".into()],
+                basis: "resolved_reporting".into(),
+            };
+            assert!(supports_basis(&claim, &elsa, &evidence, &target));
+            assert!(!supports_basis(&claim, &tom, &evidence, &target));
+        }
     }
     #[test]
     fn untrusted_outputs_cannot_escape_candidate_or_evidence_sets() {

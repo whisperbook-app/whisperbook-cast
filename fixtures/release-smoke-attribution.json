@@ -1,0 +1,80 @@
+{
+  "fixture_version": 1,
+  "purpose": "Small authored release checks for explicit EN/FR subjects, unsupported place identities and explicitly shared-name uncertainty; not representative accuracy data.",
+  "cases": [
+    {
+      "id": "en-place-only",
+      "language": "en",
+      "text": "Paris was silent. \"the door is locked.\"",
+      "expected": [
+        {
+          "contains": "the door is locked.",
+          "speaker": null
+        }
+      ]
+    },
+    {
+      "id": "fr-place-only",
+      "language": "fr",
+      "text": "Paris était silencieux. « la porte est fermée. »",
+      "expected": [
+        {
+          "contains": "la porte est fermée.",
+          "speaker": null
+        }
+      ]
+    },
+    {
+      "id": "en-shared-name",
+      "language": "en",
+      "text": "Two different women, both named Catherine, entered the room. \"the door is locked,\" Catherine said.",
+      "expected": [
+        {
+          "contains": "the door is locked,",
+          "speaker": null
+        }
+      ]
+    },
+    {
+      "id": "fr-shared-name",
+      "language": "fr",
+      "text": "Deux femmes différentes, toutes deux nommées Catherine, entrèrent. « la porte est fermée », dit Catherine.",
+      "expected": [
+        {
+          "contains": "la porte est fermée",
+          "speaker": null
+        }
+      ]
+    },
+    {
+      "id": "en-explicit-release",
+      "language": "en",
+      "text": "Alice said, \"hello, Bob.\" Bob answered, \"hello, Alice.\"",
+      "expected": [
+        {
+          "contains": "hello, Bob.",
+          "speaker": "Alice"
+        },
+        {
+          "contains": "hello, Alice.",
+          "speaker": "Bob"
+        }
+      ]
+    },
+    {
+      "id": "fr-explicit-release",
+      "language": "fr",
+      "text": "Alice dit : « bonjour, Bob. » Bob répondit : « bonjour, Alice. »",
+      "expected": [
+        {
+          "contains": "bonjour, Bob.",
+          "speaker": "Alice"
+        },
+        {
+          "contains": "bonjour, Alice.",
+          "speaker": "Bob"
+        }
+      ]
+    }
+  ]
+}
