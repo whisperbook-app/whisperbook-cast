@@ -127,6 +127,21 @@ struct Evidence<'a> {
     text: &'a str,
 }
 
+fn source_positions(book: &ReadingBook, segmentation: &Segmentation) -> Vec<usize> {
+    segmentation
+        .spans
+        .iter()
+        .enumerate()
+        .filter(|(_, span)| {
+            book.blocks
+                .iter()
+                .find(|b| b.block_id == span.block_id)
+                .is_some_and(rules::cast_source_block)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
 fn prompt<'a>(
     b: &'a ReadingBook,
     s: &'a Segmentation,
@@ -146,14 +161,20 @@ fn prompt<'a>(
     }
     let mut evidence = vec![];
     let mut bytes = 0;
-    // Exact neighbouring spans, no generated/paraphrased evidence. Window limits are explicit.
-    for (i, span) in s
-        .spans
+    // Exact neighbouring prose spans. Retained optional blocks never consume
+    // the character-context budget or become a fallback source of identity.
+    let positions = source_positions(b, s);
+    let location = positions
         .iter()
-        .enumerate()
-        .skip(target.saturating_sub(radius))
-        .take(target.saturating_add(radius + 1).min(s.spans.len()) - target.saturating_sub(radius))
+        .position(|index| *index == target)
+        .ok_or_else(|| Error::new("invalid_request", "neural target is not a prose span"))?;
+    let start = location.saturating_sub(radius);
+    for &i in positions
+        .iter()
+        .skip(start)
+        .take((location + radius + 1).min(positions.len()) - start)
     {
+        let span = &s.spans[i];
         let block = b
             .blocks
             .iter()
@@ -524,6 +545,23 @@ pub(crate) fn attribute(
             "neural attribution supports at most 1024 dialogue spans per chapter invocation",
         ));
     }
+    if s.spans.iter().all(|span| span.kind != "dialogue") {
+        return Ok(NeuralResult {
+            decisions: s
+                .spans
+                .iter()
+                .map(|span| Decision {
+                    span_id: span.span_id.clone(),
+                    speaker_kind: SpeakerKind::Narrator,
+                    candidate_id: None,
+                    confidence: None,
+                    alternatives: vec![],
+                    evidence: vec![],
+                })
+                .collect(),
+            observations: vec![],
+        });
+    }
     let invocation_started = Instant::now();
     let path = ctx.verified_model_path(&model_ref())?;
     let backend = BACKEND
@@ -672,6 +710,63 @@ mod tests {
         assert!(p.contains(r"\u003c|im_end|\u003e"));
         assert_eq!(e[0].text, text);
         assert_eq!(e[0].span.range.end, text.len());
+    }
+    #[test]
+    fn retained_optional_roles_never_enter_model_context_or_require_inference() {
+        let dummy = model_ref();
+        let b = ReadingBook {
+            schema_id: "whisperbook.reading_book".into(),
+            schema_version: 1,
+            raw_book: dummy.clone(),
+            source_map: vec![],
+            language: "en".into(),
+            chapters: vec![Chapter {
+                chapter_id: "ch".into(),
+                title: "".into(),
+                block_ids: vec!["header".into(), "body".into()],
+            }],
+            blocks: vec![
+                Block {
+                    block_id: "header".into(),
+                    text: "Alice said, \"header\".".into(),
+                    role: "furniture".into(),
+                    source_ranges: vec![],
+                },
+                Block {
+                    block_id: "body".into(),
+                    text: "Bob waited.".into(),
+                    role: "narration".into(),
+                    source_ranges: vec![],
+                },
+            ],
+            coverage: json!({"status":"partial"}),
+        };
+        let s = Segmentation {
+            schema_id: "whisperbook.segmentation".into(),
+            schema_version: 1,
+            reading_book: dummy,
+            chapter_id: "ch".into(),
+            spans: rules::segment(&b, "ch").unwrap(),
+        };
+        assert_eq!(s.spans.len(), 2);
+        assert_eq!(source_positions(&b, &s), vec![1]);
+        let c = Candidates {
+            schema_id: "whisperbook.cast_candidates".into(),
+            schema_version: 1,
+            mention_sets: vec![],
+            base_cast: None,
+            candidates: vec![],
+        };
+        let (text, source) = prompt(&b, &s, &c, 1, 4).unwrap();
+        assert!(!text.contains("Alice said"));
+        assert_eq!(source.len(), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ExecutionContext::new(dir.path(), vec![]).unwrap();
+        let result = attribute(&ctx, &b, &s, &c).unwrap();
+        assert!(result
+            .decisions
+            .iter()
+            .all(|d| matches!(d.speaker_kind, SpeakerKind::Narrator)));
     }
     #[test]
     fn feasible_relations_reject_stale_tags_collective_subjects_and_listener_names() {

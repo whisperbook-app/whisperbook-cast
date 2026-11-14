@@ -430,3 +430,55 @@ fn retired_neural_profile_requires_an_explicit_new_proposal() {
     assert_eq!(error["code"], "unsupported");
     assert!(error["message"].as_str().unwrap().contains("v2 is retired"));
 }
+
+#[test]
+fn optional_roles_retain_exact_narration_but_never_propose_characters() {
+    let mut f = Fixture::new("Bob said, \"hello.\"");
+    let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
+    let mut book = ctx.read_json(&f.reading).unwrap();
+    book["chapters"][0]["block_ids"] = json!(["h", "n", "f", "b"]);
+    let blocks = book["blocks"].as_array_mut().unwrap();
+    for (id, role, text) in [
+        ("h", "heading", "Alice said, \"a heading\"."),
+        ("n", "note", "Margaret wrote this note."),
+        ("f", "furniture", "Paris, page one."),
+    ] {
+        blocks.push(json!({"block_id":id,"text":text,"role":role,"source_ranges":[]}));
+    }
+    f.reading = f.put("whisperbook.reading_book", book.clone());
+    let (segmentation, seg) = f.call(
+        "cast.segment",
+        json!({"reading_book":f.reading,"chapter_id":"ch"}),
+    );
+    for block in book["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["block_id"] != "b")
+    {
+        let spans: Vec<_> = seg["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["block_id"] == block["block_id"])
+            .collect();
+        assert!(!spans.is_empty());
+        assert!(spans.iter().all(|s| s["kind"] == "narration"));
+        let text = block["text"].as_str().unwrap();
+        let reconstructed: String = spans
+            .iter()
+            .map(|s| {
+                &text[s["range"]["start"].as_u64().unwrap() as usize
+                    ..s["range"]["end"].as_u64().unwrap() as usize]
+            })
+            .collect();
+        assert_eq!(reconstructed, text);
+    }
+    let (mentions, _) = f.call(
+        "cast.mentions",
+        json!({"reading_book":f.reading,"segmentation":segmentation}),
+    );
+    let (_, cast) = f.call("cast.reconcile", json!({"mention_sets":[mentions]}));
+    assert_eq!(cast["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(cast["candidates"][0]["labels"], json!(["Bob"]));
+}

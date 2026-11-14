@@ -2,6 +2,10 @@ use crate::*;
 use regex::Regex;
 use std::collections::{BTreeMap, HashSet};
 
+pub(crate) fn cast_source_block(block: &Block) -> bool {
+    !matches!(block.role.as_str(), "heading" | "note" | "furniture")
+}
+
 pub(crate) fn validate_book(book: &ReadingBook) -> Result<(), Error> {
     if !matches!(
         book.language.as_str(),
@@ -131,7 +135,10 @@ pub(crate) fn segment(book: &ReadingBook, chapter_id: &str) -> Result<Vec<Span>,
         if b.text.is_empty() {
             continue;
         }
-        if matches!(b.role.as_str(), "heading" | "note" | "furniture") {
+        if !cast_source_block(b) {
+            // Retain exact text for reversible host inclusion. Such blocks never
+            // establish dialogue, name mentions, or speaker context.
+            spans.push(make_span(b, 0, b.text.len(), false));
             continue;
         }
         let mut dialogue = vec![false; b.text.len()];
@@ -423,7 +430,7 @@ pub(crate) fn mentions(book: &ReadingBook, seg: &Segmentation) -> Result<Vec<Men
         .block_ids
     {
         let b = book.blocks.iter().find(|b| &b.block_id == bid).unwrap();
-        if !seg.spans.iter().any(|s| s.block_id == *bid) {
+        if !cast_source_block(b) || !seg.spans.iter().any(|s| s.block_id == *bid) {
             continue;
         }
         for m in names.find_iter(&b.text) {

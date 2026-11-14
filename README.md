@@ -14,7 +14,7 @@ cargo test --locked
 
 | Operation | Implemented baseline |
 | --- | --- |
-| `cast.segment` | Chapter-scoped sentence spans with UTF-8 byte offsets; paired straight/curly quotes, nested guillemets, line-initial dialogue dashes, French reporting-clause interruption |
+| `cast.segment` | Chapter-scoped sentence spans with UTF-8 byte offsets; retained heading/note/furniture text is narration for reversible host inclusion; paired straight/curly quotes, nested guillemets, line-initial dialogue dashes, French reporting-clause interruption |
 | `cast.mentions` | Source-backed capitalized name candidates and EN/FR pronouns; every mention retains its block and exact range |
 | `cast.reconcile` | Canonical input ordering, exact normalized name grouping within one reading-book/chapter scope, evidence preservation, explicit immutable accepted snapshot via `base_cast` |
 | `cast.attribute` | Explicit rules profile: adjacent EN/FR speech-verb subjects. Neural profile: local Qwen3 speaker proposals with bounded candidate/evidence IDs and exact supporting byte spans |
@@ -41,3 +41,5 @@ Native hosts can link `staticlib` or `cdylib` through [include/whisperbook_cast.
 Tests cover authored EN/FR Unicode byte offsets, nested/interrupted dialogue, unknown speech and quoted “I”, alias collisions, exact reporting evidence, explicit correction preservation, input-order independence, missing transitive grants, unsupported features, digest corruption and cancellation. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --locked` before release. No speech-quality or trained-model accuracy claim is made.
 
 Adapter 1.0.0 accepts only the published v3 neural profile. Requests pinned to retired v2 fail explicitly with `unsupported`; they never run v3 under the old profile ID. Existing accepted snapshots are not rewritten. The retained v2 manifest is historical evidence, not an advertised capability.
+
+Retained `heading`, `note` and `furniture` blocks receive exact narration spans. The conductor owns their default exclusion and reversible inclusion. They never produce cast mentions or consume neural name/speaker context. A chapter without dialogue returns narrator decisions without loading or invoking the model.

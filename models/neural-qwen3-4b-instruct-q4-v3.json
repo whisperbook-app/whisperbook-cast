@@ -40,7 +40,7 @@
     "entity_filter": "source-entity-classifier-v2",
     "entity_filter_batch_candidates": 8,
     "entity_filter_max_output_tokens": 256,
-    "entity_filter_system_sha256": "1b46b0818c2039a216bd88cfc48e1026a016f603974348344ab87399f137501f",
+    "entity_filter_system_sha256": "903056dc12dd95fe48b83a07975f2054cd1a5cbd1960135ee5e5d8b71dce91ee",
     "speaker_evidence_max_spans": 2,
     "attribution_bases": [
       "named_reporting",
