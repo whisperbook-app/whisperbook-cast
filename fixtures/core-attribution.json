@@ -1,0 +1,58 @@
+{
+  "fixture_version": 1,
+  "purpose": "Authored evaluation of speaker attribution; these examples are not training data or an accuracy benchmark for novels.",
+  "cases": [
+    {
+      "id": "en-pronoun-reporting",
+      "language": "en",
+      "text": "Chapter 1\n\nElsa placed her coat beside Tom. “Did you bring the map?” she asked. Tom nodded. “It is in my bag,” he replied.\n",
+      "expected": [
+        {"contains": "Did you bring the map?", "speaker": "Elsa"},
+        {"contains": "It is in my bag,", "speaker": "Tom"}
+      ]
+    },
+    {
+      "id": "en-action-turn",
+      "language": "en",
+      "text": "Chapter 1\n\n“Wait for me,” Elsa said. Tom turned back. “I am not going anywhere.”\n",
+      "expected": [
+        {"contains": "Wait for me,", "speaker": "Elsa"},
+        {"contains": "I am not going anywhere.", "speaker": "Tom"}
+      ]
+    },
+    {
+      "id": "en-ambiguous",
+      "language": "en",
+      "text": "Chapter 1\n\nElsa and Tom watched the door. “Someone is coming.” Neither spoke again.\n",
+      "expected": [
+        {"contains": "Someone is coming.", "speaker": null}
+      ]
+    },
+    {
+      "id": "fr-pronoun-reporting",
+      "language": "fr",
+      "text": "Chapitre 1\n\nElsa déposa son manteau près de Tom. « As-tu apporté la carte ? » demanda-t-elle. Tom hocha la tête. « Elle est dans mon sac », répondit-il.\n",
+      "expected": [
+        {"contains": "As-tu apporté la carte ?", "speaker": "Elsa"},
+        {"contains": "Elle est dans mon sac", "speaker": "Tom"}
+      ]
+    },
+    {
+      "id": "fr-action-turn",
+      "language": "fr",
+      "text": "Chapitre 1\n\n« Attends-moi », dit Elsa. Tom se retourna. « Je ne pars pas. »\n",
+      "expected": [
+        {"contains": "Attends-moi", "speaker": "Elsa"},
+        {"contains": "Je ne pars pas.", "speaker": "Tom"}
+      ]
+    },
+    {
+      "id": "fr-ambiguous",
+      "language": "fr",
+      "text": "Chapitre 1\n\nElsa et Tom regardaient la porte. « Quelqu’un arrive. » Ils gardèrent ensuite le silence.\n",
+      "expected": [
+        {"contains": "Quelqu’un arrive.", "speaker": null}
+      ]
+    }
+  ]
+}

@@ -56,7 +56,7 @@ impl Fixture {
                 execution_profile: ExecutionProfile {
                     profile_id: "default".into(),
                     adapter_id: "whisperbook-cast".into(),
-                    adapter_version: "0.1.0".into(),
+                    adapter_version: "1.0.0".into(),
                     model_assets: vec![],
                     settings: Default::default(),
                 },
@@ -340,7 +340,7 @@ fn neural_profile_is_pinned_and_never_silently_falls_back() {
         "cast.attribute",
         json!({"reading_book":f.reading,"segmentation":s,"cast_candidates":c}),
     );
-    inv.request.execution_profile.profile_id = "neural-qwen3-4b-instruct-q4-v2".into();
+    inv.request.execution_profile.profile_id = "neural-qwen3-4b-instruct-q4-v3".into();
     inv.request.execution_profile.model_assets = vec![neural_model_ref()];
     let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
     assert_eq!(
@@ -365,4 +365,68 @@ fn neural_profile_is_pinned_and_never_silently_falls_back() {
         execute(&inv, &ctx).last().unwrap().body["error"]["code"],
         "unsupported"
     );
+}
+
+#[test]
+fn same_labels_in_different_chapters_remain_distinct_and_attribute_in_scope() {
+    let mut f = Fixture::new("unused");
+    let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
+    let mut book = ctx.read_json(&f.reading).unwrap();
+    book["chapters"] = json!([
+        {"chapter_id":"mother","title":"Mother","block_ids":["m"]},
+        {"chapter_id":"daughter","title":"Daughter","block_ids":["d"]}
+    ]);
+    book["blocks"] = json!([
+        {"block_id":"m","text":"Catherine said, \"I am the mother.\"","role":"narration","source_ranges":[]},
+        {"block_id":"d","text":"Catherine said, \"I am the daughter.\"","role":"narration","source_ranges":[]}
+    ]);
+    f.reading = f.put("whisperbook.reading_book", book);
+    let mut sets = vec![];
+    let mut segmentations = vec![];
+    for chapter in ["mother", "daughter"] {
+        let (seg, _) = f.call(
+            "cast.segment",
+            json!({"reading_book":f.reading,"chapter_id":chapter}),
+        );
+        let (mentions, _) = f.call(
+            "cast.mentions",
+            json!({"reading_book":f.reading,"segmentation":seg}),
+        );
+        sets.push(mentions);
+        segmentations.push(seg);
+    }
+    let (reference, cast) = f.call("cast.reconcile", json!({"mention_sets":sets}));
+    let candidates = cast["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0]["labels"], json!(["Catherine"]));
+    assert_eq!(candidates[1]["labels"], json!(["Catherine"]));
+    assert_ne!(candidates[0]["candidate_id"], candidates[1]["candidate_id"]);
+    let mut speakers = vec![];
+    for segmentation in segmentations {
+        let (_, attribution) = f.call("cast.attribute",json!({"reading_book":f.reading,"segmentation":segmentation,"cast_candidates":reference}));
+        let candidate = attribution["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["speaker_kind"] == "candidate")
+            .unwrap();
+        speakers.push(candidate["candidate_id"].clone());
+    }
+    assert_ne!(speakers[0], speakers[1]);
+}
+
+#[test]
+fn retired_neural_profile_requires_an_explicit_new_proposal() {
+    let f = Fixture::new("Alice said, \"hello.\"");
+    let mut invocation = f.inv(
+        "cast.segment",
+        json!({"reading_book":f.reading,"chapter_id":"ch"}),
+    );
+    invocation.request.execution_profile.profile_id = "neural-qwen3-4b-instruct-q4-v2".into();
+    invocation.request.execution_profile.adapter_version = "0.1.0".into();
+    let context = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
+    let events = execute(&invocation, &context);
+    let error = &events.last().unwrap().body["error"];
+    assert_eq!(error["code"], "unsupported");
+    assert!(error["message"].as_str().unwrap().contains("v2 is retired"));
 }

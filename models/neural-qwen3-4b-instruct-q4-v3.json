@@ -1,0 +1,54 @@
+{
+  "profile": {
+    "profile_id": "neural-qwen3-4b-instruct-q4-v3",
+    "adapter_id": "whisperbook-cast",
+    "adapter_version": "1.0.0",
+    "model_assets": [
+      {
+        "schema_id": "whisperbook.model_asset",
+        "schema_version": 1,
+        "sha256": "2fde00ce69dd4899c70d020845e2638353015bba0fdf161b3eb965f2bca4464e",
+        "media_type": "application/vnd.gguf",
+        "byte_length": 2497280736
+      }
+    ],
+    "settings": {}
+  },
+  "source": {
+    "repository": "bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF",
+    "revision": "ae44f08e1392f39c0e474af10c3ff8355c8b6688",
+    "file": "Qwen_Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+    "url": "https://huggingface.co/bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF/resolve/ae44f08e1392f39c0e474af10c3ff8355c8b6688/Qwen_Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+    "upstream_model": "Qwen/Qwen3-4B-Instruct-2507",
+    "license": "Apache-2.0",
+    "upstream_revision": "cdbee75f17c01a7cc42f958dc650907174af0554"
+  },
+  "runtime": {
+    "crate": "llama-cpp-2",
+    "version": "0.1.161",
+    "native_revision": "d81235049384534c167caea52b85a694f6103d14",
+    "backend": "cpu",
+    "threads": 4,
+    "context_tokens": 2048,
+    "max_output_tokens": 96,
+    "sampler": "GBNF candidate/evidence enums, then greedy",
+    "template": "qwen3-instruct2507-chatml-v1",
+    "prompt": "source-grounded-basis-speaker-v3",
+    "timeout_seconds_per_utterance": 120,
+    "timeout_seconds_per_invocation": 600,
+    "system_prompt_sha256": "418e049db4ca7381769a296adb41224971d3852b0c95929df84f29f903d195e1",
+    "entity_filter": "source-entity-classifier-v2",
+    "entity_filter_batch_candidates": 8,
+    "entity_filter_max_output_tokens": 256,
+    "entity_filter_system_sha256": "1b46b0818c2039a216bd88cfc48e1026a016f603974348344ab87399f137501f",
+    "speaker_evidence_max_spans": 2,
+    "attribution_bases": [
+      "named_reporting",
+      "resolved_reporting",
+      "action_continuation"
+    ],
+    "evidence_grammar": "complete narration-name anchor first; distinct citations; adjacent grammatical-basis guard; unknown always available",
+    "identity_scope": "reading-book SHA and chapter; duplicate labels are not accepted identity"
+  },
+  "install": "Store exact GGUF bytes as objects/<sha256> in the host-owned object store and grant the full ArtifactRef. No runtime network or automatic downloads."
+}

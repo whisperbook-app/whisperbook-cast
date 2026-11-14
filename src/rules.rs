@@ -482,7 +482,8 @@ pub(crate) fn mentions(book: &ReadingBook, seg: &Segmentation) -> Result<Vec<Men
 pub(crate) fn reconcile(mut sets: Vec<(ArtifactRef, Mentions)>) -> Result<Candidates, Error> {
     sets.sort_by(|a, b| a.0.sha256.cmp(&b.0.sha256));
     sets.dedup_by(|a, b| a.0 == b.0);
-    let mut groups: BTreeMap<String, Vec<(String, CandidateEvidence)>> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, String, String), Vec<(String, CandidateEvidence)>> =
+        BTreeMap::new();
     for (r, set) in &sets {
         let mut ids = HashSet::new();
         for m in &set.mentions {
@@ -490,18 +491,25 @@ pub(crate) fn reconcile(mut sets: Vec<(ArtifactRef, Mentions)>) -> Result<Candid
                 return Err(Error::new("invalid_artifact", "duplicate mention_id"));
             }
             if m.kind == "name" && !m.text.trim().is_empty() {
-                groups.entry(m.text.to_lowercase()).or_default().push((
-                    m.text.clone(),
-                    CandidateEvidence {
-                        mentions: r.clone(),
-                        mention_id: m.mention_id.clone(),
-                    },
-                ));
+                groups
+                    .entry((
+                        set.reading_book.sha256.clone(),
+                        set.chapter_id.clone(),
+                        m.text.to_lowercase(),
+                    ))
+                    .or_default()
+                    .push((
+                        m.text.clone(),
+                        CandidateEvidence {
+                            mentions: r.clone(),
+                            mention_id: m.mention_id.clone(),
+                        },
+                    ));
             }
         }
     }
     let mut candidates = vec![];
-    for (key, mut entries) in groups {
+    for ((reading, chapter, key), mut entries) in groups {
         entries.sort_by(|a, b| {
             (&a.1.mentions.sha256, &a.1.mention_id).cmp(&(&b.1.mentions.sha256, &b.1.mention_id))
         });
@@ -509,7 +517,7 @@ pub(crate) fn reconcile(mut sets: Vec<(ArtifactRef, Mentions)>) -> Result<Candid
         labels.sort();
         labels.dedup();
         candidates.push(Candidate {
-            candidate_id: id("candidate", &[&key]),
+            candidate_id: id("candidate", &[&reading, &chapter, &key]),
             labels,
             evidence: entries.into_iter().map(|e| e.1).collect(),
         });
@@ -522,19 +530,15 @@ pub(crate) fn reconcile(mut sets: Vec<(ArtifactRef, Mentions)>) -> Result<Candid
         candidates,
     })
 }
-fn explicit_subjects(t: &str) -> Vec<(String, Range)> {
-    let name = name_pattern();
-    let patterns = [
-        format!(
-            r"(?P<name>{name})\s+(?:said|asked|replied|whispered|shouted|cried|murmured|added|answered|dit|demanda|répondit|murmura|cria|ajouta|déclara)\b"
-        ),
-        format!(
-            r"\b(?:said|asked|replied|whispered|shouted|cried|murmured|added|answered|dit|demanda|répondit|murmura|cria|ajouta|déclara)\s+(?P<name>{name})"
-        ),
-    ];
+pub(crate) fn explicit_subjects(t: &str) -> Vec<(String, Range)> {
+    static PATTERNS: std::sync::OnceLock<Vec<Regex>> = std::sync::OnceLock::new();
+    let patterns=PATTERNS.get_or_init(|| {
+        let name=name_pattern();
+        [format!(r"(?P<name>{name})\s+(?:said|asked|replied|whispered|shouted|cried|murmured|added|answered|announced|dit|demanda|répondit|murmura|cria|ajouta|déclara|annonça)\b"),format!(r"\b(?:said|asked|replied|whispered|shouted|cried|murmured|added|answered|announced|dit|demanda|répondit|murmura|cria|ajouta|déclara|annonça)\s+(?P<name>{name})")].iter().map(|pattern|Regex::new(pattern).unwrap()).collect()
+    });
     let mut out = vec![];
     for p in patterns {
-        for cap in Regex::new(&p).unwrap().captures_iter(t) {
+        for cap in p.captures_iter(t) {
             let n = cap.name("name").unwrap();
             if !n.as_str().split_whitespace().any(stopped) {
                 let whole = cap.get(0).unwrap();

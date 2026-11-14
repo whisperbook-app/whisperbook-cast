@@ -1,0 +1,146 @@
+{
+  "fixture_version": 1,
+  "purpose": "Authored EN/FR development stress checks for explicit subject/listener distinctions, uncertainty, place distractors, and continuing action. These cases informed v3 and are not held out.",
+  "cases": [
+    {
+      "id": "en-subject-listener",
+      "language": "en",
+      "text": "Nora said to Jules, \"keep the lamp.\"",
+      "expected": [
+        {
+          "contains": "keep the lamp.",
+          "speaker": "Nora"
+        }
+      ]
+    },
+    {
+      "id": "fr-subject-listener",
+      "language": "fr",
+      "text": "Nora dit à Jules : « garde la lampe. »",
+      "expected": [
+        {
+          "contains": "garde la lampe.",
+          "speaker": "Nora"
+        }
+      ]
+    },
+    {
+      "id": "en-two-women-ambiguous",
+      "language": "en",
+      "text": "Nora and Alice were both women. \"the door is locked,\" she said.",
+      "expected": [
+        {
+          "contains": "the door is locked,",
+          "speaker": null
+        }
+      ]
+    },
+    {
+      "id": "fr-two-women-ambiguous",
+      "language": "fr",
+      "text": "Nora et Alice étaient deux femmes. « la porte est fermée », dit-elle.",
+      "expected": [
+        {
+          "contains": "la porte est fermée",
+          "speaker": null
+        }
+      ]
+    },
+    {
+      "id": "en-place-only",
+      "language": "en",
+      "text": "Paris was silent. \"the door is locked.\"",
+      "expected": [
+        {
+          "contains": "the door is locked.",
+          "speaker": null
+        }
+      ]
+    },
+    {
+      "id": "fr-place-only",
+      "language": "fr",
+      "text": "Paris était silencieux. « la porte est fermée. »",
+      "expected": [
+        {
+          "contains": "la porte est fermée.",
+          "speaker": null
+        }
+      ]
+    },
+    {
+      "id": "en-action-shift",
+      "language": "en",
+      "text": "\"stay here,\" Nora said. Jules lifted the lamp. \"I will look upstairs.\"",
+      "expected": [
+        {
+          "contains": "stay here,",
+          "speaker": "Nora"
+        },
+        {
+          "contains": "I will look upstairs.",
+          "speaker": "Jules"
+        }
+      ]
+    },
+    {
+      "id": "fr-action-shift",
+      "language": "fr",
+      "text": "« reste ici », dit Nora. Jules leva la lampe. « Je vais voir en haut. »",
+      "expected": [
+        {
+          "contains": "reste ici",
+          "speaker": "Nora"
+        },
+        {
+          "contains": "Je vais voir en haut.",
+          "speaker": "Jules"
+        }
+      ]
+    },
+    {
+      "id": "en-explicit-gender-antecedent",
+      "language": "en",
+      "text": "Nora was the only woman. Jules was the only man. She faced him and whispered, \"the key is gone.\"",
+      "expected": [
+        {
+          "contains": "the key is gone.",
+          "speaker": "Nora"
+        }
+      ]
+    },
+    {
+      "id": "fr-explicit-gender-antecedent",
+      "language": "fr",
+      "text": "Nora était la seule femme. Jules était le seul homme. Elle lui murmura : « la clé a disparu. »",
+      "expected": [
+        {
+          "contains": "la clé a disparu.",
+          "speaker": "Nora"
+        }
+      ]
+    },
+    {
+      "id": "en-shared-name",
+      "language": "en",
+      "text": "Two different women, both named Catherine, entered the room. \"the door is locked,\" Catherine said.",
+      "expected": [
+        {
+          "contains": "the door is locked,",
+          "speaker": null
+        }
+      ]
+    },
+    {
+      "id": "fr-shared-name",
+      "language": "fr",
+      "text": "Deux femmes différentes, toutes deux nommées Catherine, entrèrent. « la porte est fermée », dit Catherine.",
+      "expected": [
+        {
+          "contains": "la porte est fermée",
+          "speaker": null
+        }
+      ]
+    }
+  ]
+}

@@ -357,13 +357,13 @@ pub fn describe() -> Value {
         "input_schema_versions":inputs.into_iter().map(|s|json!({"schema_id":format!("whisperbook.{s}"),"versions":[1]})).collect::<Vec<_>>(),
         "output_schema_versions":[{"schema_id":format!("whisperbook.{output}"),"versions":[1]}],
         "features":if operation_id == "cast.attribute" {vec!["en-fr-rule-baseline", "offline-neural-attribution"]} else {vec!["en-fr-rule-baseline"]},"languages":["en","fr","en-US","en-GB","fr-FR"],"media_types":["application/json"],
-        "profiles":[{"profile_id":"default","adapter_id":"whisperbook-cast","adapter_version":"0.1.0","model_assets":[],"settings":{}},{"profile_id":"rules-en-fr-v1","adapter_id":"whisperbook-cast","adapter_version":"0.1.0","model_assets":[],"settings":{}},{"profile_id":neural::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":"0.1.0","model_assets":[neural::model_ref()],"settings":{}}]
+        "profiles":[{"profile_id":"default","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":[],"settings":{}},{"profile_id":"rules-en-fr-v1","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":[],"settings":{}},{"profile_id":neural::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":[neural::model_ref()],"settings":{}}]
     })).collect::<Vec<_>>();
-    json!({"wire_version":"1.0.0","adapter_id":"whisperbook-cast","adapter_version":"0.1.0","operations":operations,"diagnostic":false})
+    json!({"wire_version":"1.0.0","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","operations":operations,"diagnostic":false})
 }
 
 pub fn neural_configuration() -> Value {
-    json!({"runtime":"llama-cpp-2@0.1.161","native_revision":"d81235049384534c167caea52b85a694f6103d14","template":"qwen3-instruct2507-chatml-v1","prompt":"source-evidence-first-speaker-v2","entity_filter":"source-entity-classifier-v1","entity_filter_batch_candidates":8,"entity_filter_max_output_tokens":256,"entity_filter_system_sha256":store::digest(neural::entity_system_prompt().as_bytes()),"context_tokens":2048,"max_output_tokens":96,"sampler":"grammar-then-greedy","cpu_threads":4,"timeout_seconds_per_utterance":120,"timeout_seconds_per_invocation":600,"system_prompt_sha256":store::digest(neural::system_prompt().as_bytes()),"context_window":"nearest 9 or fewer complete source spans, shrunk to token budget","neural_operations":["cast.attribute"],"rules_operations":["cast.segment","cast.mentions","cast.reconcile","cast.describe"]})
+    json!({"runtime":"llama-cpp-2@0.1.161","native_revision":"d81235049384534c167caea52b85a694f6103d14","template":"qwen3-instruct2507-chatml-v1","prompt":"source-grounded-basis-speaker-v3","entity_filter":"source-entity-classifier-v2","entity_filter_batch_candidates":8,"entity_filter_max_output_tokens":256,"entity_filter_system_sha256":store::digest(neural::entity_system_prompt().as_bytes()),"context_tokens":2048,"max_output_tokens":96,"sampler":"grammar-then-greedy","cpu_threads":4,"timeout_seconds_per_utterance":120,"timeout_seconds_per_invocation":600,"system_prompt_sha256":store::digest(neural::system_prompt().as_bytes()),"context_window":"nearest 9 or fewer complete source spans, shrunk to token budget","speaker_evidence_max_spans":2,"attribution_bases":["named_reporting","resolved_reporting","action_continuation"],"evidence_grammar":"complete narration-name anchor first; distinct citations; adjacent grammatical-basis guard; unknown always available","identity_scope":"reading-book SHA and chapter; duplicate labels are not accepted identity","neural_operations":["cast.attribute"],"rules_operations":["cast.segment","cast.mentions","cast.reconcile","cast.describe"]})
 }
 
 pub fn execute(invocation: &Invocation, context: &ExecutionContext) -> Vec<Event> {
@@ -384,7 +384,7 @@ pub fn execute(invocation: &Invocation, context: &ExecutionContext) -> Vec<Event
         Ok((output, observations)) => {
             emit(json!({"type":"artifact","artifact":output}));
             emit(
-                json!({"type":"completed","result":{"input_dependencies":invocation.request.input_artifacts,"output_refs":[output],"coverage":{"status":"partial"},"implementation_provenance":{"adapter_id":"whisperbook-cast","adapter_version":"0.1.0","execution_profile":invocation.request.execution_profile,"diagnostic":false},"quality_observations":quality_observations(&invocation.request, observations)}}),
+                json!({"type":"completed","result":{"input_dependencies":invocation.request.input_artifacts,"output_refs":[output],"coverage":{"status":"partial"},"implementation_provenance":{"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","execution_profile":invocation.request.execution_profile,"diagnostic":false},"quality_observations":quality_observations(&invocation.request, observations)}}),
             );
         }
         Err(error) => {
@@ -475,8 +475,11 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
         ));
     }
     let p = &req.execution_profile;
+    if p.profile_id == "neural-qwen3-4b-instruct-q4-v2" {
+        return Err(Error::new("unsupported", "neural v2 is retired in adapter 1.0.0; explicitly choose the v3 profile to produce a new proposal. Existing accepted identities are not changed."));
+    }
     if p.adapter_id != "whisperbook-cast"
-        || p.adapter_version != "0.1.0"
+        || p.adapter_version != "1.0.0"
         || (p.profile_id != neural::PROFILE
             && (!p.model_assets.is_empty()
                 || !p.settings.is_empty()
@@ -594,8 +597,9 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
             if let Some(r) = &p.prior_attribution {
                 let _: Value = read(ctx, r, "whisperbook.attribution")?;
             }
+            let scoped = chapter_candidates(ctx, &candidates, &p.reading_book, &seg.chapter_id)?;
             let mut decisions = if neural {
-                let proposal = neural::attribute(ctx, &book, &seg, &candidates)?;
+                let proposal = neural::attribute(ctx, &book, &seg, &scoped)?;
                 observations = proposal.observations;
                 proposal
                     .decisions
@@ -606,7 +610,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                     })
                     .collect::<Result<Vec<_>, _>>()?
             } else {
-                rules::attribute(&book, &seg, &candidates)?
+                rules::attribute(&book, &seg, &scoped)?
             };
             if let Some(r) = &p.constraints {
                 preserve_corrections(
@@ -816,6 +820,30 @@ fn validated_mentions(ctx: &ExecutionContext, r: &ArtifactRef) -> Result<Mention
     rules::validate_segmentation(&book, &seg, &mentions.reading_book)?;
     rules::validate_mentions(&book, &seg, &mentions)?;
     Ok(mentions)
+}
+// Only explicit mention evidence scopes a name cluster to a chapter. Identical
+// labels in another chapter are not proof of the same character.
+fn chapter_candidates(
+    ctx: &ExecutionContext,
+    cast: &Candidates,
+    reading: &ArtifactRef,
+    chapter: &str,
+) -> Result<Candidates, Error> {
+    let mut scoped_sets = std::collections::HashSet::new();
+    for reference in &cast.mention_sets {
+        let mentions: Mentions = read(ctx, reference, "whisperbook.mentions")?;
+        if mentions.reading_book == *reading && mentions.chapter_id == chapter {
+            scoped_sets.insert(reference.clone());
+        }
+    }
+    let mut result = cast.clone();
+    result.candidates.retain(|candidate| {
+        candidate
+            .evidence
+            .iter()
+            .any(|e| scoped_sets.contains(&e.mentions))
+    });
+    Ok(result)
 }
 fn validate_candidates(ctx: &ExecutionContext, cast: &Candidates) -> Result<(), Error> {
     let mut sets = std::collections::HashMap::new();
