@@ -974,43 +974,78 @@ fn slice_results_apply_to_the_book_directly() {
     }
 }
 
+/// segment -> mentions for one chapter of `book`, in slice mode: (slice, segmentation, mentions).
+fn mention_set(
+    store: &mut Store,
+    book: &Book,
+    chapter: &str,
+) -> (ArtifactRef, ArtifactRef, ArtifactRef) {
+    let slice = store.put("whisperbook.chapter_slice", &book.slice(chapter));
+    let seg = store.call(
+        "cast.segment",
+        json!({"chapter_slice":slice,"chapter_id":chapter}),
+        SLICE,
+    );
+    let mentions = store.call(
+        "cast.mentions",
+        json!({"chapter_slice":slice,"segmentation":seg.0}),
+        SLICE,
+    );
+    (slice, seg.0, mentions.0)
+}
+
+fn reconcile(store: &mut Store, sets: &[&ArtifactRef]) -> (ArtifactRef, Value) {
+    store.call("cast.reconcile", json!({"mention_sets":sets}), WHOLE)
+}
+
+fn candidate<'a>(cast: &'a Value, label: &str) -> &'a Value {
+    cast["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["labels"].as_array().unwrap().iter().any(|l| l == label))
+        .unwrap_or_else(|| panic!("no candidate labelled {label} in {cast}"))
+}
+
+/// The same name in two chapters is ONE candidate in slice mode: this operation groups by
+/// name only; telling two people of one name apart is the conductor's and the listener's
+/// job. The candidate attributes in both chapters and can be described.
 #[test]
-fn candidates_attribute_in_slice_mode_and_stay_chapter_scoped() {
-    // Same label in two chapters stays two candidates; a candidate set that spans chapters
-    // is scoped by evidence, as in whole-book mode.
+fn the_same_name_in_two_chapters_is_one_candidate_in_slice_mode() {
     let book = Book::new("en")
         .chapter(
             "mother",
             "Mother",
-            &[("m", "Catherine said, \"I am the mother.\"", "narration")],
+            &[("m", "Catherine said, \"i am the mother.\"", "narration")],
         )
         .chapter(
             "daughter",
             "Daughter",
-            &[("d", "Catherine said, \"I am the daughter.\"", "narration")],
+            &[("d", "Catherine said, \"i am the daughter.\"", "narration")],
         );
     let mut store = Store::new();
     let mut sets = vec![];
     let mut slices = vec![];
     for chapter in ["mother", "daughter"] {
-        let slice = store.put("whisperbook.chapter_slice", &book.slice(chapter));
-        let seg = store.call(
-            "cast.segment",
-            json!({"chapter_slice":slice,"chapter_id":chapter}),
-            SLICE,
-        );
-        let mentions = store.call(
-            "cast.mentions",
-            json!({"chapter_slice":slice,"segmentation":seg.0}),
-            SLICE,
-        );
-        sets.push(mentions.0.clone());
-        slices.push((slice, seg.0));
+        let (slice, seg, mentions) = mention_set(&mut store, &book, chapter);
+        sets.push(mentions);
+        slices.push((slice, seg));
     }
-    let (cast, cast_value) = store.call("cast.reconcile", json!({"mention_sets":sets}), WHOLE);
+    let (cast, cast_value) = reconcile(&mut store, &[&sets[0], &sets[1]]);
     let candidates = cast_value["candidates"].as_array().unwrap();
-    assert_eq!(candidates.len(), 2);
-    assert_ne!(candidates[0]["candidate_id"], candidates[1]["candidate_id"]);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0]["labels"], json!(["Catherine"]));
+    let evidence = candidates[0]["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 2);
+    let covered: std::collections::BTreeSet<_> = evidence
+        .iter()
+        .map(|e| e["mentions"]["sha256"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        covered,
+        sets.iter().map(|r| r.sha256.clone()).collect(),
+        "the candidate lists its mentions from every chapter it covers"
+    );
     let mut speakers = vec![];
     for (slice, seg) in slices {
         let (_, attribution) = store.call(
@@ -1026,14 +1061,459 @@ fn candidates_attribute_in_slice_mode_and_stay_chapter_scoped() {
             .unwrap();
         speakers.push(speaker["candidate_id"].clone());
     }
-    assert_ne!(speakers[0], speakers[1]);
-    // The reconciled set can describe a slice-mode candidate.
+    assert_eq!(speakers[0], speakers[1]);
+    assert_eq!(speakers[0], candidates[0]["candidate_id"]);
     let (_, sheet) = store.call(
         "cast.describe",
         json!({"cast_candidates":cast,"candidate_id":candidates[0]["candidate_id"]}),
         WHOLE,
     );
     assert!(sheet["description"].as_str().unwrap().contains("Catherine"));
+    assert_eq!(sheet["evidence"].as_array().unwrap().len(), 2);
+}
+
+fn three_chapters() -> Book {
+    Book::new("en")
+        .chapter(
+            "c1",
+            "One",
+            &[(
+                "b1",
+                "Marie said, \"good morning.\" Paul listened.",
+                "narration",
+            )],
+        )
+        .chapter(
+            "c2",
+            "Two",
+            &[("b2", "Marie said, \"not again.\" Anna waited.", "narration")],
+        )
+        .chapter(
+            "c3",
+            "Three",
+            &[("b3", "Anna said, \"at last.\" Marie smiled.", "narration")],
+        )
+}
+
+/// What the conductor relies on: growing the prefix 1..N to 1..N+1 never alters the
+/// evidence a candidate already had, it only adds the new chapter's mentions.
+#[test]
+fn growing_the_chapter_prefix_only_adds_evidence() {
+    let book = three_chapters();
+    let mut store = Store::new();
+    let sets: Vec<_> = ["c1", "c2", "c3"]
+        .iter()
+        .map(|c| mention_set(&mut store, &book, c).2)
+        .collect();
+    // (mention id, block id, range) of every mention of every set, by (set digest, id).
+    let mut located = std::collections::BTreeMap::new();
+    for set in &sets {
+        let value = store.read(set);
+        for m in value["mentions"].as_array().unwrap() {
+            located.insert(
+                (
+                    set.sha256.clone(),
+                    m["mention_id"].as_str().unwrap().to_string(),
+                ),
+                (m["block_id"].clone(), m["range"].clone(), m["text"].clone()),
+            );
+        }
+    }
+    let evidence_of = |c: &Value| -> Vec<(String, String)> {
+        c["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["mentions"]["sha256"].as_str().unwrap().to_string(),
+                    e["mention_id"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let mut previous: Option<Value> = None;
+    for n in 1..=3 {
+        let prefix: Vec<&ArtifactRef> = sets[..n].iter().collect();
+        let (_, cast) = reconcile(&mut store, &prefix);
+        if let Some(before) = &previous {
+            for old in before["candidates"].as_array().unwrap() {
+                let label = old["labels"][0].as_str().unwrap();
+                let grown = candidate(&cast, label);
+                assert_eq!(grown["candidate_id"], old["candidate_id"], "{label}");
+                let (old_ev, new_ev) = (evidence_of(old), evidence_of(grown));
+                for e in &old_ev {
+                    assert!(new_ev.contains(e), "{label} lost {e:?} growing to {n}");
+                    assert!(located.contains_key(e));
+                }
+                // Everything added comes from the new chapter's mention set alone.
+                for e in new_ev.iter().filter(|e| !old_ev.contains(e)) {
+                    assert_eq!(e.0, sets[n - 1].sha256, "{label}");
+                }
+                // The added mention is a mention of that name, at a real block and range.
+                for e in &new_ev {
+                    let (block, range, text) = &located[e];
+                    assert!(block.is_string() && range["start"].is_u64());
+                    assert_eq!(text.as_str().unwrap().to_lowercase(), label.to_lowercase());
+                }
+            }
+        }
+        previous = Some(cast);
+    }
+    let last = previous.unwrap();
+    let marie = candidate(&last, "Marie");
+    assert_eq!(evidence_of(marie).len(), 3, "Marie speaks in all three");
+    assert_eq!(evidence_of(candidate(&last, "Anna")).len(), 2);
+    assert_eq!(evidence_of(candidate(&last, "Paul")).len(), 1);
+    // The same set of chapters gives the same candidates whichever chapters came first.
+    for order in [[0usize, 1, 2], [2, 1, 0], [1, 2, 0], [2, 0, 1]] {
+        let shuffled: Vec<&ArtifactRef> = order.iter().map(|i| &sets[*i]).collect();
+        let (_, cast) = reconcile(&mut store, &shuffled);
+        assert_eq!(cast, last);
+    }
+}
+
+/// An attribution for chapter N reads the mention sets its candidates name and nothing
+/// else: a store holding only chapter 2's slice and segmentation plus the two mention sets
+/// is enough, and the decision cites chapter 2's own blocks.
+#[test]
+fn slice_attribution_uses_a_candidate_that_spans_chapters_with_dereferenced_grants_only() {
+    let book = three_chapters();
+    let mut full = Store::new();
+    let (_, _, m1) = mention_set(&mut full, &book, "c1");
+    let (slice2, seg2, m2) = mention_set(&mut full, &book, "c2");
+    let (cast, cast_value) = reconcile(&mut full, &[&m1, &m2]);
+    let marie = candidate(&cast_value, "Marie")["candidate_id"].clone();
+    assert_eq!(
+        candidate(&cast_value, "Marie")["evidence"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let mut lean = Store::new();
+    let copy = |lean: &mut Store, r: &ArtifactRef| {
+        let copied = lean.put(&r.schema_id, &full.read(r));
+        assert_eq!(&copied, r);
+    };
+    for r in [&slice2, &seg2, &m1, &m2, &cast] {
+        copy(&mut lean, r);
+    }
+    assert!(!lean.grants.is_empty());
+    let (_, attribution) = lean.call(
+        "cast.attribute",
+        json!({"chapter_slice":slice2,"segmentation":seg2,"cast_candidates":cast}),
+        SLICE,
+    );
+    let decision = attribution["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["speaker_kind"] == "candidate")
+        .unwrap();
+    assert_eq!(decision["candidate_id"], marie);
+    for e in decision["evidence"].as_array().unwrap() {
+        assert_eq!(e["block_id"], "b2", "evidence stays in the analysed slice");
+    }
+    // Describing needs the closure of the proposal, which a host grants.
+    let (_, sheet) = full.call(
+        "cast.describe",
+        json!({"cast_candidates":cast,"candidate_id":marie}),
+        WHOLE,
+    );
+    assert_eq!(sheet["evidence"].as_array().unwrap().len(), 2);
+}
+
+/// Whichever order the mention sets arrive in, with repeats, the bytes are the same.
+#[test]
+fn slice_reconcile_is_independent_of_request_order() {
+    let book = three_chapters();
+    let mut store = Store::new();
+    let sets: Vec<_> = ["c1", "c2", "c3"]
+        .iter()
+        .map(|c| mention_set(&mut store, &book, c).2)
+        .collect();
+    let mut seen = vec![];
+    let orders: [&[usize]; 7] = [
+        &[0, 1, 2],
+        &[0, 2, 1],
+        &[1, 0, 2],
+        &[1, 2, 0],
+        &[2, 0, 1],
+        &[2, 1, 0],
+        &[2, 0, 1, 2],
+    ];
+    for order in orders {
+        let given: Vec<&ArtifactRef> = order.iter().map(|i| &sets[*i]).collect();
+        let (r, _) = reconcile(&mut store, &given);
+        seen.push((r.clone(), store.bytes(&r)));
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]));
+}
+
+/// Descriptions ("la jeune fille") never group across chapters, in either order; only
+/// names do. A description candidate lives in one chapter's mention set.
+#[test]
+fn a_description_only_speaker_in_two_chapters_stays_two_candidates() {
+    let book = Book::new("fr")
+        .chapter(
+            "a",
+            "A",
+            &[("a1", "La jeune fille entra. Marie sourit.", "narration")],
+        )
+        .chapter(
+            "b",
+            "B",
+            &[("b1", "La jeune fille revint. Marie partit.", "narration")],
+        );
+    let mut store = Store::new();
+    let mut sets = vec![];
+    for chapter in ["a", "b"] {
+        let (_, _, mentions) = mention_set(&mut store, &book, chapter);
+        let mut value = store.read(&mentions);
+        value["mentions"].as_array_mut().unwrap().push(json!({
+            "mention_id":format!("description-{chapter}"),
+            "block_id":format!("{chapter}1"),
+            "range":{"start":0,"end":14},
+            "text":"La jeune fille",
+            "kind":"description"
+        }));
+        sets.push(store.put("whisperbook.mentions", &value));
+    }
+    let mut results = vec![];
+    for order in [[0usize, 1], [1, 0]] {
+        let given: Vec<&ArtifactRef> = order.iter().map(|i| &sets[*i]).collect();
+        results.push(reconcile(&mut store, &given));
+    }
+    assert_eq!(results[0].0, results[1].0);
+    let (cast, value) = &results[0];
+    let described: Vec<_> = value["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["labels"] == json!(["La jeune fille"]))
+        .collect();
+    assert_eq!(described.len(), 2);
+    assert_ne!(described[0]["candidate_id"], described[1]["candidate_id"]);
+    for c in &described {
+        let evidence = c["evidence"].as_array().unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert!(evidence[0]["mention_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("description-"));
+    }
+    // The name beside it still groups across the two chapters.
+    assert_eq!(
+        candidate(value, "Marie")["evidence"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let (_, sheet) = store.call(
+        "cast.describe",
+        json!({"cast_candidates":cast,"candidate_id":described[0]["candidate_id"]}),
+        WHOLE,
+    );
+    assert!(sheet["description"]
+        .as_str()
+        .unwrap()
+        .contains("La jeune fille"));
+    // A proposal that spans chapters with a description is not accepted evidence.
+    let mut forged = value.clone();
+    let both: Vec<Value> = described.iter().map(|c| c["evidence"][0].clone()).collect();
+    forged["candidates"] = json!([{
+        "candidate_id":"forged",
+        "labels":["La jeune fille"],
+        "evidence":both
+    }]);
+    let forged = store.put("whisperbook.cast_candidates", &forged);
+    assert_eq!(
+        code(&store.try_call(
+            "cast.describe",
+            json!({"cast_candidates":forged,"candidate_id":"forged"}),
+            WHOLE
+        )),
+        "invalid_input"
+    );
+}
+
+/// Names differing in case are one candidate and keep every spelling as a label; titles
+/// and partial names are NOT unified (exact normalized-name rule, as within a chapter).
+#[test]
+fn slice_grouping_is_exactly_the_within_chapter_name_rule() {
+    let book = Book::new("en")
+        .chapter(
+            "one",
+            "One",
+            &[(
+                "x1",
+                "Miss Bennet sat. Mr Bennet stood. Bennet left. Jane smiled.",
+                "narration",
+            )],
+        )
+        .chapter(
+            "two",
+            "Two",
+            &[(
+                "y1",
+                "Miss Bennet stood. MISS BENNET sat. Jane left.",
+                "narration",
+            )],
+        );
+    let mut store = Store::new();
+    let one = mention_set(&mut store, &book, "one").2;
+    let two = mention_set(&mut store, &book, "two").2;
+    let (_, cast) = reconcile(&mut store, &[&one, &two]);
+    let labels: Vec<_> = cast["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["labels"].clone())
+        .collect();
+    assert!(
+        labels.contains(&json!(["MISS BENNET", "Miss Bennet"])),
+        "{labels:?}"
+    );
+    assert!(labels.contains(&json!(["Mr Bennet"])));
+    assert!(labels.contains(&json!(["Bennet"])));
+    assert!(labels.contains(&json!(["Jane"])));
+    assert_eq!(
+        candidate(&cast, "Miss Bennet")["evidence"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        candidate(&cast, "Jane")["evidence"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+/// A name that is only a title or a single letter ("M" left by "M. Dupont") stays in its
+/// chapter in slice mode; a full name that merely starts with a title groups across them.
+#[test]
+fn a_title_or_initial_alone_never_groups_across_chapters() {
+    let book = Book::new("fr")
+        .chapter(
+            "a",
+            "A",
+            &[(
+                "a1",
+                "M. Dupont entra. M. de Villefort parla. Lady Catherine sourit.",
+                "narration",
+            )],
+        )
+        .chapter(
+            "b",
+            "B",
+            &[("b1", "M. Noirtier sortit. Villefort revint. Lady Catherine partit. Mr. Bennet vit Mrs. Bennet.", "narration")],
+        )
+        .chapter(
+            "c",
+            "C",
+            &[("c1", "M. Morrel dit oui. Villefort sourit. Mrs. Bennet rit.", "narration")],
+        );
+    let mut store = Store::new();
+    let sets: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .map(|c| mention_set(&mut store, &book, c).2)
+        .collect();
+    let given: Vec<&ArtifactRef> = sets.iter().collect();
+    let (_, cast) = reconcile(&mut store, &given);
+    let by_label = |label: &str| -> Vec<&Value> {
+        cast["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["labels"] == json!([label]))
+            .collect()
+    };
+    let m = by_label("M");
+    assert_eq!(m.len(), 3, "one `M` candidate per chapter");
+    for c in &m {
+        assert_eq!(
+            c["evidence"].as_array().unwrap().len(),
+            if c["evidence"][0]["mentions"]["sha256"] == sets[0].sha256 {
+                2
+            } else {
+                1
+            }
+        );
+        let one_set: std::collections::BTreeSet<_> = c["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["mentions"]["sha256"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(one_set.len(), 1);
+    }
+    let ids: std::collections::BTreeSet<_> = m
+        .iter()
+        .map(|c| c["candidate_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(by_label("Mrs").len(), 2, "Mrs in chapters b and c");
+    assert_eq!(by_label("Mr").len(), 1);
+    let villefort = by_label("Villefort");
+    assert_eq!(villefort.len(), 1);
+    assert_eq!(villefort[0]["evidence"].as_array().unwrap().len(), 3);
+    let lady = by_label("Lady Catherine");
+    assert_eq!(lady.len(), 1);
+    assert_eq!(lady[0]["evidence"].as_array().unwrap().len(), 2);
+    // Request order changes nothing.
+    let reversed: Vec<&ArtifactRef> = sets.iter().rev().collect();
+    assert_eq!(reconcile(&mut store, &reversed).1, cast);
+}
+
+/// Version 1 and version 2 mention sets are never reconciled together: a whole-book set
+/// names a reading book and a slice set names a slice, so there is no chapter in common to
+/// scope by. The refusal is decided from the references.
+#[test]
+fn version_1_and_version_2_mention_sets_are_not_mixed() {
+    let book = fixture_book();
+    let mut store = Store::new();
+    let reading = book.reading_book(&mut store);
+    let [_, whole, _, _] = analyse_book(&mut store, &reading, "ch1");
+    let sliced = mention_set(&mut store, &book, "ch2").2;
+    assert_eq!((whole.0.schema_version, sliced.schema_version), (1, 2));
+    for order in [[&whole.0, &sliced], [&sliced, &whole.0]] {
+        let outcome = store.try_call("cast.reconcile", json!({"mention_sets":order}), WHOLE);
+        assert_eq!(code(&outcome), "invalid_input");
+        assert!(outcome.terminal()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("version 1 and version 2"));
+    }
+    // Each version on its own is fine.
+    reconcile(&mut store, &[&sliced]);
+    reconcile(&mut store, &[&whole.0]);
+}
+
+/// Whole-book mode keeps its per-chapter scope: the same name in two chapters is two
+/// candidates even when both mention sets are reconciled in one request.
+#[test]
+fn whole_book_reconcile_still_scopes_names_to_a_chapter() {
+    let book = fixture_book();
+    let mut store = Store::new();
+    let reading = book.reading_book(&mut store);
+    let ch1 = analyse_book(&mut store, &reading, "ch1")[1].0.clone();
+    let ch2 = analyse_book(&mut store, &reading, "ch2")[1].0.clone();
+    let (_, cast) = reconcile(&mut store, &[&ch1, &ch2]);
+    let heloise: Vec<_> = cast["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["labels"] == json!(["Héloïse"]))
+        .collect();
+    assert_eq!(heloise.len(), 2);
+    assert_ne!(heloise[0]["candidate_id"], heloise[1]["candidate_id"]);
 }
 
 // ---------------------------------------------------------------- request rules

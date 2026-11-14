@@ -483,37 +483,138 @@ pub(crate) fn mentions(book: &ReadingBook, seg: &Segmentation) -> Result<Vec<Men
     });
     Ok(out)
 }
+/// Where a group of mentions lives. Whole-book mode scopes a name to its reading book and
+/// chapter, as it always has. Slice mode (version 2 mention sets) scopes a name to the set
+/// of mention sets in the request, so the same name in two chapters is one candidate, and
+/// scopes a description to the chapter that carries it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum GroupKey {
+    /// Version 1: (reading book digest, chapter id, lowercased text).
+    ChapterName(String, String, String),
+    /// Version 2 name: the lowercased text alone.
+    Name(String),
+    /// Version 2 name that is only a title or a single letter: (slice digest, chapter id,
+    /// lowercased text). Scoped to its chapter like a description, never across chapters.
+    ScopedName(String, String, String),
+    /// Version 2 description: (slice digest, chapter id, lowercased text).
+    Description(String, String, String),
+}
+/// Lowercased names that are only a title or an honorific. Such a name ("M" left by
+/// "M. Dupont", "Mr" left by "Mr. Bennet") says nothing about who is meant, so in slice
+/// mode it never groups across chapters. A single letter is treated the same way.
+const TITLE_NAMES: [&str; 42] = [
+    "m",
+    "mr",
+    "mrs",
+    "ms",
+    "miss",
+    "dr",
+    "sir",
+    "lady",
+    "lord",
+    "madam",
+    "madame",
+    "mme",
+    "mademoiselle",
+    "mlle",
+    "monsieur",
+    "mgr",
+    "docteur",
+    "maître",
+    "me",
+    "abbé",
+    "père",
+    "frère",
+    "sœur",
+    "comte",
+    "comtesse",
+    "duc",
+    "duchesse",
+    "baron",
+    "baronne",
+    "marquis",
+    "marquise",
+    "capitaine",
+    "colonel",
+    "général",
+    "captain",
+    "major",
+    "reverend",
+    "father",
+    "uncle",
+    "aunt",
+    "oncle",
+    "tante",
+];
+fn title_or_initial(key: &str) -> bool {
+    key.chars().count() == 1 || TITLE_NAMES.contains(&key)
+}
+impl GroupKey {
+    fn candidate_id(&self) -> String {
+        match self {
+            Self::ChapterName(reading, chapter, key) => id("candidate", &[reading, chapter, key]),
+            Self::Name(key) => id("candidate", &["slice-name", key]),
+            Self::ScopedName(slice, chapter, key) => {
+                id("candidate", &["slice-scoped-name", slice, chapter, key])
+            }
+            Self::Description(slice, chapter, key) => {
+                id("candidate", &["slice-description", slice, chapter, key])
+            }
+        }
+    }
+}
 pub(crate) fn reconcile(mut sets: Vec<(ArtifactRef, Mentions)>) -> Result<Candidates, Error> {
     sets.sort_by(|a, b| a.0.sha256.cmp(&b.0.sha256));
     sets.dedup_by(|a, b| a.0 == b.0);
-    let mut groups: BTreeMap<(String, String, String), Vec<(String, CandidateEvidence)>> =
-        BTreeMap::new();
+    let slices = sets.iter().filter(|(r, _)| r.schema_version == 2).count();
+    if slices != 0 && slices != sets.len() {
+        return Err(Error::new(
+            "incompatible_inputs",
+            "mention sets of version 1 and version 2 cannot be reconciled together",
+        ));
+    }
+    let slice_mode = slices != 0;
+    let mut groups: BTreeMap<GroupKey, Vec<(String, CandidateEvidence)>> = BTreeMap::new();
     for (r, set) in &sets {
         let mut ids = HashSet::new();
         for m in &set.mentions {
             if !ids.insert(&m.mention_id) {
                 return Err(Error::new("invalid_artifact", "duplicate mention_id"));
             }
-            if m.kind == "name" && !m.text.trim().is_empty() {
-                groups
-                    .entry((
-                        set.reading_book.sha256.clone(),
-                        set.chapter_id.clone(),
-                        m.text.to_lowercase(),
-                    ))
-                    .or_default()
-                    .push((
-                        m.text.clone(),
-                        CandidateEvidence {
-                            mentions: r.clone(),
-                            mention_id: m.mention_id.clone(),
-                        },
-                    ));
+            if m.text.trim().is_empty() {
+                continue;
             }
+            let key = m.text.to_lowercase();
+            let group = match (m.kind.as_str(), slice_mode) {
+                ("name", false) => GroupKey::ChapterName(
+                    set.reading_book.sha256.clone(),
+                    set.chapter_id.clone(),
+                    key,
+                ),
+                ("name", true) if title_or_initial(&key) => GroupKey::ScopedName(
+                    set.reading_book.sha256.clone(),
+                    set.chapter_id.clone(),
+                    key,
+                ),
+                ("name", true) => GroupKey::Name(key),
+                ("description", true) => GroupKey::Description(
+                    set.reading_book.sha256.clone(),
+                    set.chapter_id.clone(),
+                    key,
+                ),
+                _ => continue,
+            };
+            groups.entry(group).or_default().push((
+                m.text.clone(),
+                CandidateEvidence {
+                    mentions: r.clone(),
+                    mention_id: m.mention_id.clone(),
+                },
+            ));
         }
     }
     let mut candidates = vec![];
-    for ((reading, chapter, key), mut entries) in groups {
+    for (group, mut entries) in groups {
         entries.sort_by(|a, b| {
             (&a.1.mentions.sha256, &a.1.mention_id).cmp(&(&b.1.mentions.sha256, &b.1.mention_id))
         });
@@ -521,7 +622,7 @@ pub(crate) fn reconcile(mut sets: Vec<(ArtifactRef, Mentions)>) -> Result<Candid
         labels.sort();
         labels.dedup();
         candidates.push(Candidate {
-            candidate_id: id("candidate", &[&reading, &chapter, &key]),
+            candidate_id: group.candidate_id(),
             labels,
             evidence: entries.into_iter().map(|e| e.1).collect(),
         });

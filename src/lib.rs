@@ -909,6 +909,16 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
             if let Some(r) = &p.accepted_cast {
                 let _: Value = read(ctx, r, "whisperbook.cast_snapshot")?;
             }
+            // Decided from the references, before any byte is read: whole-book (version 1)
+            // and slice (version 2) mention sets name different scopes and never mix.
+            if p.mention_sets.iter().any(|r| r.schema_version == 2)
+                && p.mention_sets.iter().any(|r| r.schema_version != 2)
+            {
+                return Err(Error::new(
+                    "incompatible_inputs",
+                    "mention sets of version 1 and version 2 cannot be reconciled together",
+                ));
+            }
             let mut sets = vec![];
             for r in &p.mention_sets {
                 let m: Mentions = validated_mentions(ctx, r)?;
@@ -1501,7 +1511,12 @@ fn validate_candidate_evidence(
                 .ok_or_else(|| {
                     Error::new("invalid_artifact", "candidate evidence missing mention")
                 })?;
-            if m.kind != "name"
+            // A description is evidence only in slice mode, and only for a candidate that
+            // stays inside the one chapter (mention set) that carries it.
+            let described = m.kind == "description"
+                && set.schema_version == 2
+                && c.evidence.iter().all(|other| other.mentions == e.mentions);
+            if (m.kind != "name" && !described)
                 || !c
                     .labels
                     .iter()
