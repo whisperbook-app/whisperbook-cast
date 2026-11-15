@@ -1,6 +1,55 @@
 use crate::*;
 use regex::Regex;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Invocation-local indexes refer to positions, never copies or mutable book
+/// state. They are built only for a validated ReadingBook in the wire path.
+pub(crate) struct BookIndex {
+    blocks: HashMap<String, usize>,
+    chapters: HashMap<String, HashSet<String>>,
+}
+impl BookIndex {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        fn table_bytes<T>(capacity: usize) -> usize {
+            if capacity == 0 {
+                return 0;
+            }
+            // Hash tables allocate a power-of-two bucket count, with extra
+            // control bytes. Capacity excludes the reserved empty buckets.
+            (capacity + 1).next_power_of_two() * (std::mem::size_of::<T>() + 1) + 32
+        }
+        table_bytes::<(String, usize)>(self.blocks.capacity())
+            + self.blocks.keys().map(String::capacity).sum::<usize>()
+            + table_bytes::<(String, HashSet<String>)>(self.chapters.capacity())
+            + self
+                .chapters
+                .iter()
+                .map(|(id, blocks)| {
+                    id.capacity()
+                        + table_bytes::<String>(blocks.capacity())
+                        + blocks.iter().map(String::capacity).sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+    pub(crate) fn new(book: &ReadingBook) -> Self {
+        Self {
+            blocks: book
+                .blocks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b.block_id.clone(), i))
+                .collect(),
+            chapters: book
+                .chapters
+                .iter()
+                .map(|c| (c.chapter_id.clone(), c.block_ids.iter().cloned().collect()))
+                .collect(),
+        }
+    }
+    fn block<'a>(&self, book: &'a ReadingBook, id: &str) -> Option<&'a Block> {
+        self.blocks.get(id).map(|&i| &book.blocks[i])
+    }
+}
 
 pub(crate) fn cast_source_block(block: &Block) -> bool {
     !matches!(block.role.as_str(), "heading" | "note" | "furniture")
@@ -36,26 +85,31 @@ pub(crate) fn validate_segmentation(
     seg: &Segmentation,
     r: &ArtifactRef,
 ) -> Result<(), Error> {
+    validate_segmentation_indexed(book, &BookIndex::new(book), seg, r)
+}
+pub(crate) fn validate_segmentation_indexed(
+    book: &ReadingBook,
+    index: &BookIndex,
+    seg: &Segmentation,
+    r: &ArtifactRef,
+) -> Result<(), Error> {
     if &seg.reading_book != r {
         return Err(Error::new(
             "incompatible_inputs",
             "segmentation belongs to another reading book",
         ));
     }
-    let chapter = book
+    let chapter = index
         .chapters
-        .iter()
-        .find(|c| c.chapter_id == seg.chapter_id)
+        .get(&seg.chapter_id)
         .ok_or_else(|| Error::new("invalid_artifact", "chapter not found"))?;
     let mut ids = HashSet::new();
     let mut ends = BTreeMap::new();
     for s in &seg.spans {
-        let b = book
-            .blocks
-            .iter()
-            .find(|b| b.block_id == s.block_id)
+        let b = index
+            .block(book, &s.block_id)
             .ok_or_else(|| Error::new("invalid_artifact", "span block missing"))?;
-        if !chapter.block_ids.contains(&s.block_id)
+        if !chapter.contains(&s.block_id)
             || !ids.insert(&s.span_id)
             || !matches!(s.kind.as_str(), "narration" | "dialogue")
             || !valid_range(&b.text, &s.range)
@@ -72,6 +126,7 @@ pub(crate) fn validate_segmentation(
 }
 pub(crate) fn validate_mentions(
     book: &ReadingBook,
+    index: &BookIndex,
     seg: &Segmentation,
     m: &Mentions,
 ) -> Result<(), Error> {
@@ -82,20 +137,23 @@ pub(crate) fn validate_mentions(
         ));
     }
     let mut ids = HashSet::new();
+    let mut spans: HashMap<&str, Vec<&Range>> = HashMap::new();
+    for span in &seg.spans {
+        spans.entry(&span.block_id).or_default().push(&span.range);
+    }
     for mention in &m.mentions {
-        let b = book
-            .blocks
-            .iter()
-            .find(|b| b.block_id == mention.block_id)
+        let b = index
+            .block(book, &mention.block_id)
             .ok_or_else(|| Error::new("invalid_artifact", "mention block missing"))?;
         if !ids.insert(&mention.mention_id)
             || !matches!(mention.kind.as_str(), "name" | "pronoun" | "description")
             || !valid_range(&b.text, &mention.range)
             || b.text[mention.range.start..mention.range.end] != mention.text
-            || !seg.spans.iter().any(|s| {
-                s.block_id == mention.block_id
-                    && s.range.start <= mention.range.start
-                    && s.range.end >= mention.range.end
+            || !spans.get(mention.block_id.as_str()).is_some_and(|ranges| {
+                // Segmentation was already checked for ordered, nonoverlapping
+                // ranges in each block before mention validation.
+                let position = ranges.partition_point(|r| r.start <= mention.range.start);
+                position > 0 && ranges[position - 1].end >= mention.range.end
             })
         {
             return Err(Error::new(
@@ -125,7 +183,16 @@ pub(crate) enum Mode {
     Slice,
 }
 pub(crate) fn segment(book: &ReadingBook, chapter_id: &str) -> Result<Vec<Span>, Error> {
-    segment_in(book, chapter_id, Mode::Book)
+    segment_indexed(book, &BookIndex::new(book), chapter_id, Mode::Book)
+}
+/// `segment_indexed` over a book that has no index yet.
+#[cfg(test)]
+pub(crate) fn segment_in(
+    book: &ReadingBook,
+    chapter_id: &str,
+    mode: Mode,
+) -> Result<Vec<Span>, Error> {
+    segment_indexed(book, &BookIndex::new(book), chapter_id, mode)
 }
 /// Opens a dialogue line: an em or en dash, a spaced hyphen and, in slice mode only, the
 /// double hyphen Project Gutenberg's French texts use in place of the em dash.
@@ -135,8 +202,11 @@ fn dialogue_opener(trimmed: &str, mode: Mode) -> bool {
         || trimmed.starts_with("- ")
         || (mode == Mode::Slice && trimmed.starts_with("--"))
 }
-pub(crate) fn segment_in(
+/// The one segmentation path of both modes: block lookups go through the index, and the
+/// reporting pattern is compiled (whole-book) or fetched (slice) once per invocation.
+pub(crate) fn segment_indexed(
     book: &ReadingBook,
+    index: &BookIndex,
     chapter_id: &str,
     mode: Mode,
 ) -> Result<Vec<Span>, Error> {
@@ -146,11 +216,17 @@ pub(crate) fn segment_in(
         .find(|c| c.chapter_id == chapter_id)
         .ok_or_else(|| Error::new("invalid_request", "chapter_id not found"))?;
     let mut spans = vec![];
+    let book_tags;
+    let tags = match mode {
+        Mode::Book => {
+            book_tags = french_tags();
+            &book_tags
+        }
+        Mode::Slice => slice_french_tags(),
+    };
     for bid in &chapter.block_ids {
-        let b = book
-            .blocks
-            .iter()
-            .find(|b| &b.block_id == bid)
+        let b = index
+            .block(book, bid)
             .ok_or_else(|| Error::new("invalid_artifact", "chapter block missing"))?;
         if b.text.is_empty() {
             continue;
@@ -190,21 +266,28 @@ pub(crate) fn segment_in(
             line_start += line.len();
         }
         // Explicit French reporting clauses inside guillemets/dash speech are narration.
-        let tags = match mode {
-            Mode::Book => french_tags(),
-            Mode::Slice => slice_french_tags().clone(),
-        };
-        for c in tags.captures_iter(&b.text) {
-            let m = c.get(0).unwrap();
-            // In slice mode a title alone ("dit M.") is not a speaker: no reporting clause.
-            if mode == Mode::Slice
-                && c.name("name")
-                    .is_some_and(|n| slice_name_key(n.as_str()).is_none())
-            {
-                continue;
+        let mut narrate = |start: usize, end: usize| {
+            if dialogue[start..end].iter().any(|v| *v) {
+                dialogue[start..end].fill(false);
             }
-            if dialogue[m.start()..m.end()].iter().any(|v| *v) {
-                dialogue[m.start()..m.end()].fill(false);
+        };
+        match mode {
+            Mode::Book => {
+                for m in tags.find_iter(&b.text) {
+                    narrate(m.start(), m.end());
+                }
+            }
+            Mode::Slice => {
+                for c in tags.captures_iter(&b.text) {
+                    // A title alone ("dit M.") is not a speaker: no reporting clause.
+                    if c.name("name")
+                        .is_some_and(|n| slice_name_key(n.as_str()).is_none())
+                    {
+                        continue;
+                    }
+                    let m = c.get(0).unwrap();
+                    narrate(m.start(), m.end());
+                }
             }
         }
         let mut start = 0;
@@ -219,22 +302,30 @@ pub(crate) fn segment_in(
         spans.push(make_span(b, start, b.text.len(), state));
     }
     let mut sentences = vec![];
+    let mut previous_block = None;
+    let mut closing_quotes = HashSet::new();
     for span in spans {
-        let block = book
-            .blocks
-            .iter()
-            .find(|b| b.block_id == span.block_id)
-            .unwrap();
-        sentences.extend(split_sentences(block, &span, mode));
+        let block = index.block(book, &span.block_id).unwrap();
+        // Preliminary spans are emitted in block order. Retain quote positions
+        // only for the current block, so long alternating speech stays linear.
+        if previous_block != Some(block.block_id.as_str()) {
+            closing_quotes = closing_quote_positions(&block.text);
+            previous_block = Some(block.block_id.as_str());
+        }
+        sentences.extend(split_sentences(block, &span, &closing_quotes, mode));
     }
     Ok(sentences)
 }
-fn split_sentences(block: &Block, span: &Span, mode: Mode) -> Vec<Span> {
+fn split_sentences(
+    block: &Block,
+    span: &Span,
+    closing_quotes: &HashSet<usize>,
+    mode: Mode,
+) -> Vec<Span> {
     let text = &block.text[span.range.start..span.range.end];
     let chars: Vec<_> = text.char_indices().collect();
     // French typography permits whitespace before closing guillemets. Track
     // actual closers so a following opening quotation stays with its own sentence.
-    let closing_quotes = closing_quote_positions(&block.text);
     let is_closing = |index: usize| closing_quotes.contains(&(span.range.start + chars[index].0));
     let mut cuts = vec![];
     for (i, (pos, c)) in chars.iter().enumerate() {
@@ -243,7 +334,7 @@ fn split_sentences(block: &Block, span: &Span, mode: Mode) -> Vec<Span> {
         }
         if *c == '.' {
             let before = &text[..*pos];
-            let word = before.split_whitespace().last().unwrap_or("");
+            let word = before.split_whitespace().next_back().unwrap_or("");
             // Slice mode reads the abbreviation behind an opening quote or dash ("“Mr.").
             let word = match mode {
                 Mode::Book => word,
@@ -903,10 +994,22 @@ fn stopped(t: &str) -> bool {
     )
 }
 pub(crate) fn mentions(book: &ReadingBook, seg: &Segmentation) -> Result<Vec<Mention>, Error> {
-    mentions_in(book, seg, Mode::Book)
+    mentions_indexed(book, &BookIndex::new(book), seg, Mode::Book)
 }
+/// `mentions_indexed` over a book that has no index yet.
+#[cfg(test)]
 pub(crate) fn mentions_in(
     book: &ReadingBook,
+    seg: &Segmentation,
+    mode: Mode,
+) -> Result<Vec<Mention>, Error> {
+    mentions_indexed(book, &BookIndex::new(book), seg, mode)
+}
+/// The one mention path of both modes. Whole-book mode proposes every capitalised run
+/// that holds no stopword; slice mode proposes the names of `slice_names`.
+pub(crate) fn mentions_indexed(
+    book: &ReadingBook,
+    index: &BookIndex,
     seg: &Segmentation,
     mode: Mode,
 ) -> Result<Vec<Mention>, Error> {
@@ -914,6 +1017,7 @@ pub(crate) fn mentions_in(
     let pronouns =
         Regex::new(r"(?i)\b(?:I|he|she|they|we|you|je|il|elle|ils|elles|nous|vous|tu)\b").unwrap();
     let mut out = vec![];
+    let span_blocks: HashSet<_> = seg.spans.iter().map(|s| s.block_id.as_str()).collect();
     let sources: Vec<&Block> = book
         .chapters
         .iter()
@@ -921,13 +1025,24 @@ pub(crate) fn mentions_in(
         .unwrap()
         .block_ids
         .iter()
-        .map(|bid| book.blocks.iter().find(|b| &b.block_id == bid).unwrap())
-        .filter(|b| cast_source_block(b) && seg.spans.iter().any(|s| s.block_id == b.block_id))
+        .map(|bid| index.block(book, bid).unwrap())
+        .filter(|b| cast_source_block(b) && span_blocks.contains(b.block_id.as_str()))
         .collect();
+    // Slice names and spans are grouped by block once, so a chapter stays linear.
     let slice_names = match mode {
         Mode::Book => vec![],
         Mode::Slice => slice_names(&sources),
     };
+    let mut named: HashMap<&str, Vec<&Range>> = HashMap::new();
+    for (block, r) in &slice_names {
+        named.entry(block.as_str()).or_default().push(r);
+    }
+    let mut spans: HashMap<&str, Vec<&Range>> = HashMap::new();
+    if mode == Mode::Slice {
+        for span in &seg.spans {
+            spans.entry(&span.block_id).or_default().push(&span.range);
+        }
+    }
     for b in &sources {
         let bid = &b.block_id;
         let found: Vec<Range> = match mode {
@@ -940,16 +1055,20 @@ pub(crate) fn mentions_in(
                 })
                 .collect(),
             // A mention lies inside one span; slice names always do, this only guards it.
-            Mode::Slice => slice_names
-                .iter()
-                .filter(|(block, r)| {
-                    block == bid
-                        && seg.spans.iter().any(|s| {
-                            &s.block_id == bid && s.range.start <= r.start && r.end <= s.range.end
+            Mode::Slice => {
+                let within = spans.get(bid.as_str());
+                named
+                    .get(bid.as_str())
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| {
+                        within.is_some_and(|ranges| {
+                            ranges.iter().any(|s| s.start <= r.start && r.end <= s.end)
                         })
-                })
-                .map(|(_, r)| r.clone())
-                .collect(),
+                    })
+                    .map(|r| (*r).clone())
+                    .collect()
+            }
         };
         for r in found {
             out.push(Mention {
@@ -1191,43 +1310,67 @@ pub(crate) fn attribute(
     seg: &Segmentation,
     cast: &Candidates,
 ) -> Result<Vec<Value>, Error> {
-    attribute_in(book, seg, cast, Mode::Book)
+    attribute_indexed(book, &BookIndex::new(book), seg, cast, Mode::Book)
 }
-/// In slice mode a reporting subject names a candidate when their `slice_name_key`s are
-/// equal ("said Mr. Darcy" names the candidate of "Darcy"; "said Mrs. Bennet" does not
-/// name the candidate of "Bennet").
+/// `attribute_indexed` over a book that has no index yet.
+#[cfg(test)]
 pub(crate) fn attribute_in(
     book: &ReadingBook,
     seg: &Segmentation,
     cast: &Candidates,
     mode: Mode,
 ) -> Result<Vec<Value>, Error> {
-    let keys: Vec<HashSet<String>> = cast
-        .candidates
-        .iter()
-        .map(|c| c.labels.iter().filter_map(|l| slice_name_key(l)).collect())
-        .collect();
+    attribute_indexed(book, &BookIndex::new(book), seg, cast, mode)
+}
+/// What a reporting subject and a candidate label are compared by: the lowercased text
+/// in whole-book mode, the `slice_name_key` in slice mode ("said Mr. Darcy" names the
+/// candidate of "Darcy"; "said Mrs. Bennet" does not name the candidate of "Bennet").
+/// A slice-mode text that is only a title has no key and names nobody.
+fn speaker_key(text: &str, mode: Mode) -> Option<String> {
+    match mode {
+        Mode::Book => Some(text.to_lowercase()),
+        Mode::Slice => slice_name_key(text),
+    }
+}
+/// The one attribution path of both modes; only `speaker_key` and the reporting patterns
+/// differ between them.
+pub(crate) fn attribute_indexed(
+    book: &ReadingBook,
+    index: &BookIndex,
+    seg: &Segmentation,
+    cast: &Candidates,
+    mode: Mode,
+) -> Result<Vec<Value>, Error> {
+    // Each key keeps candidate order and contributes each candidate only once,
+    // exactly like the previous labels.iter().any().
+    let mut labels: HashMap<String, Vec<&Candidate>> = HashMap::new();
+    for candidate in &cast.candidates {
+        let mut seen = HashSet::new();
+        for label in &candidate.labels {
+            let Some(key) = speaker_key(label, mode) else {
+                continue;
+            };
+            if seen.insert(key.clone()) {
+                labels.entry(key).or_default().push(candidate);
+            }
+        }
+    }
     let mut out = vec![];
-    for (i, s) in seg.spans.iter().enumerate() {
+    let mut i = 0;
+    while i < seg.spans.len() {
+        let s = &seg.spans[i];
         if s.kind == "narration" {
             out.push(json!({"span_id":s.span_id,"speaker_kind":"narrator","confidence":null,"alternatives":[],"evidence":[]}));
+            i += 1;
             continue;
         }
-        let b = book
-            .blocks
-            .iter()
-            .find(|b| b.block_id == s.block_id)
-            .unwrap();
+        let b = index.block(book, &s.block_id).unwrap();
         let mut subjects = vec![];
         // Only adjacent reporting narration, never names inside quoted speech.
-        let mut run_start = i;
+        // All sentences in one same-block dialogue run share the same
+        // reporting boundaries. Find and classify those boundaries once.
+        let run_start = i;
         let mut run_end = i;
-        while run_start > 0
-            && seg.spans[run_start - 1].block_id == s.block_id
-            && seg.spans[run_start - 1].kind == "dialogue"
-        {
-            run_start -= 1;
-        }
         while run_end + 1 < seg.spans.len()
             && seg.spans[run_end + 1].block_id == s.block_id
             && seg.spans[run_end + 1].kind == "dialogue"
@@ -1265,28 +1408,26 @@ pub(crate) fn attribute_in(
         }
         let mut matches = vec![];
         for (name, r) in subjects {
-            let key = slice_name_key(&name);
-            for (c, keys) in cast.candidates.iter().zip(&keys) {
-                let named = match mode {
-                    Mode::Book => c
-                        .labels
-                        .iter()
-                        .any(|l| l.to_lowercase() == name.to_lowercase()),
-                    Mode::Slice => key.as_ref().is_some_and(|k| keys.contains(k)),
-                };
-                if named {
-                    matches.push((c.candidate_id.clone(), r.clone()));
+            if let Some(candidates) = speaker_key(&name, mode).and_then(|key| labels.get(&key)) {
+                for candidate in candidates {
+                    matches.push((candidate.candidate_id.clone(), r.clone()));
                 }
             }
         }
         matches.sort_by(|a, b| (&a.0, a.1.start).cmp(&(&b.0, b.1.start)));
         matches.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
         let unique: HashSet<_> = matches.iter().map(|m| &m.0).collect();
-        if unique.len() == 1 {
-            out.push(json!({"span_id":s.span_id,"speaker_kind":"candidate","candidate_id":matches[0].0,"confidence":null,"alternatives":[],"evidence":matches.iter().map(|m|json!({"block_id":s.block_id,"range":m.1})).collect::<Vec<_>>()}));
+        let template = if unique.len() == 1 {
+            json!({"span_id":s.span_id,"speaker_kind":"candidate","candidate_id":matches[0].0,"confidence":null,"alternatives":[],"evidence":matches.iter().map(|m|json!({"block_id":s.block_id,"range":m.1})).collect::<Vec<_>>()})
         } else {
-            out.push(json!({"span_id":s.span_id,"speaker_kind":"unknown","confidence":null,"alternatives":matches.iter().map(|m|json!({"candidate_id":m.0,"confidence":null})).collect::<Vec<_>>(),"evidence":matches.iter().map(|m|json!({"block_id":s.block_id,"range":m.1})).collect::<Vec<_>>()}));
+            json!({"span_id":s.span_id,"speaker_kind":"unknown","confidence":null,"alternatives":matches.iter().map(|m|json!({"candidate_id":m.0,"confidence":null})).collect::<Vec<_>>(),"evidence":matches.iter().map(|m|json!({"block_id":s.block_id,"range":m.1})).collect::<Vec<_>>()} )
+        };
+        for span in &seg.spans[run_start..=run_end] {
+            let mut decision = template.clone();
+            decision["span_id"] = json!(span.span_id);
+            out.push(decision);
         }
+        i = run_end + 1;
     }
     Ok(out)
 }
@@ -1649,3 +1790,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "rules_perf_tests.rs"]
+mod performance_tests;

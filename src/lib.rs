@@ -1,5 +1,7 @@
 //! Standalone EN/FR cast proposals with explicit rules and pinned offline neural attribution.
 mod ffi;
+mod inputs;
+use inputs::{InputSession, ValidatedReading};
 mod neural;
 pub use neural::{
     model_ref as neural_model_ref, unload_model as unload_neural_model, NeuralEngine,
@@ -9,6 +11,7 @@ mod store;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 pub use store::ExecutionContext;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -706,17 +709,11 @@ fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, Error> {
     serde_json::from_value(v).map_err(|e| Error::new("invalid_request", e.to_string()))
 }
 fn read<T: serde::de::DeserializeOwned>(
-    ctx: &ExecutionContext,
+    inputs: &mut InputSession<'_>,
     r: &ArtifactRef,
     schema: &str,
 ) -> Result<T, Error> {
-    if r.schema_id != schema || r.media_type != "application/json" {
-        return Err(Error::new(
-            "invalid_artifact_ref",
-            format!("expected {schema} application/json"),
-        ));
-    }
-    decode(ctx.read_json(r)?)
+    inputs.read(r, schema)
 }
 /// A request payload decoded into its operation's closed structure. The bool is slice mode.
 enum Parsed {
@@ -764,6 +761,14 @@ impl Parsed {
     }
 }
 fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>), Error> {
+    let mut inputs = InputSession::new(ctx);
+    run_with_inputs(req, ctx, &mut inputs)
+}
+fn run_with_inputs(
+    req: &Request,
+    ctx: &ExecutionContext,
+    inputs: &mut InputSession<'_>,
+) -> Result<(ArtifactRef, Vec<Value>), Error> {
     ctx.check()?;
     if req.operation_version != 1 {
         return Err(Error::new("unsupported", "unsupported operation version"));
@@ -837,17 +842,15 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
             ));
         }
     }
-    if parsed.dereferences_closure() {
-        for r in &refs {
-            ctx.read_closure(r)?;
-        }
-    }
+    // From here on every read verifies the transitive closure of what it names, once per
+    // invocation, except in slice mode, which reads exactly the artifacts it names.
+    inputs.dereference_closure(parsed.dereferences_closure());
     let mut observations = vec![];
     let output = match parsed {
         Parsed::Segment(p, slice) => {
-            validate_aux(ctx, &p.context, p.constraints.as_ref(), slice)?;
-            let book = load_text(ctx, &p.reading_book, slice, &p.context)?;
-            let spans = rules::segment_in(&book, &p.chapter_id, mode(slice))?;
+            validate_aux(inputs, &p.context, p.constraints.as_ref(), slice)?;
+            let book = load_text(inputs, &p.reading_book, slice, &p.context)?;
+            let spans = rules::segment_indexed(&book, &book.index, &p.chapter_id, mode(slice))?;
             if slice {
                 ctx.write_json(
                     "whisperbook.segmentation",
@@ -873,11 +876,10 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
             }
         }
         Parsed::Mentions(p, slice) => {
-            validate_aux(ctx, &p.context, p.constraints.as_ref(), slice)?;
-            let book = load_text(ctx, &p.reading_book, slice, &p.context)?;
-            let seg = read_segmentation(ctx, &p.segmentation, slice)?;
-            rules::validate_segmentation(&book, &seg, &p.reading_book)?;
-            let mentions = rules::mentions_in(&book, &seg, mode(slice))?;
+            validate_aux(inputs, &p.context, p.constraints.as_ref(), slice)?;
+            let book = load_text(inputs, &p.reading_book, slice, &p.context)?;
+            let seg = read_segmentation(inputs, &p.segmentation, &p.reading_book, &book, slice)?;
+            let mentions = rules::mentions_indexed(&book, &book.index, &seg, mode(slice))?;
             if slice {
                 ctx.write_json(
                     "whisperbook.mentions",
@@ -886,7 +888,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                         schema_version: 2,
                         chapter_slice: p.reading_book,
                         segmentation: p.segmentation,
-                        chapter_id: seg.chapter_id,
+                        chapter_id: seg.chapter_id.clone(),
                         mentions,
                     },
                 )
@@ -898,16 +900,16 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                         schema_version: 1,
                         reading_book: p.reading_book,
                         segmentation: p.segmentation,
-                        chapter_id: seg.chapter_id,
+                        chapter_id: seg.chapter_id.clone(),
                         mentions,
                     },
                 )
             }
         }
         Parsed::Reconcile(p) => {
-            validate_aux(ctx, &p.context, p.corrections.as_ref(), false)?;
+            validate_aux(inputs, &p.context, p.corrections.as_ref(), false)?;
             if let Some(r) = &p.accepted_cast {
-                let _: Value = read(ctx, r, "whisperbook.cast_snapshot")?;
+                let _: Value = read(inputs, r, "whisperbook.cast_snapshot")?;
             }
             // Decided from the references, before any byte is read: whole-book (version 1)
             // and slice (version 2) mention sets name different scopes and never mix.
@@ -921,7 +923,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
             }
             let mut sets = vec![];
             for r in &p.mention_sets {
-                let m: Mentions = validated_mentions(ctx, r)?;
+                let m = validated_mentions(inputs, r)?;
                 if let Some(scope) = &p.scope {
                     if !scope.chapter_ids.contains(&m.chapter_id) {
                         return Err(Error::new(
@@ -930,7 +932,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                         ));
                     }
                 }
-                sets.push((r.clone(), m));
+                sets.push((r.clone(), (*m).clone()));
             }
             let mut candidates = rules::reconcile(sets)?;
             candidates.base_cast = p.accepted_cast;
@@ -939,19 +941,18 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
         Parsed::Attribute(p, slice) => {
             let p = *p;
             if let Some(r) = &p.accepted_cast {
-                let _: Value = read(ctx, r, "whisperbook.cast_snapshot")?;
+                let _: Value = read(inputs, r, "whisperbook.cast_snapshot")?;
             }
-            validate_aux(ctx, &p.context, p.constraints.as_ref(), slice)?;
-            let book = load_text(ctx, &p.reading_book, slice, &p.context)?;
-            let seg = read_segmentation(ctx, &p.segmentation, slice)?;
-            rules::validate_segmentation(&book, &seg, &p.reading_book)?;
+            validate_aux(inputs, &p.context, p.constraints.as_ref(), slice)?;
+            let book = load_text(inputs, &p.reading_book, slice, &p.context)?;
+            let seg = read_segmentation(inputs, &p.segmentation, &p.reading_book, &book, slice)?;
             let candidates: Candidates =
-                read(ctx, &p.cast_candidates, "whisperbook.cast_candidates")?;
+                read(inputs, &p.cast_candidates, "whisperbook.cast_candidates")?;
             // Slice mode reads the mention sets the candidates name and nothing behind
             // them: another chapter's slice and segmentation are not part of this request.
             let sets = if slice {
                 slice_mention_sets(
-                    ctx,
+                    inputs,
                     &candidates,
                     &p.reading_book,
                     &p.segmentation,
@@ -959,7 +960,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                     &seg,
                 )?
             } else {
-                validate_candidates(ctx, &candidates)?
+                validate_candidates(inputs, &candidates)?
             };
             if let (Some(base), Some(accepted)) = (&candidates.base_cast, &p.accepted_cast) {
                 if base != accepted {
@@ -970,7 +971,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                 }
             }
             if let Some(r) = &p.prior_attribution {
-                let _: Value = read(ctx, r, "whisperbook.attribution")?;
+                let _: Value = read(inputs, r, "whisperbook.attribution")?;
             }
             let scoped = chapter_candidates(&candidates, &sets, &p.reading_book, &seg.chapter_id);
             let mut decisions = if neural {
@@ -985,12 +986,12 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                     })
                     .collect::<Result<Vec<_>, _>>()?
             } else {
-                rules::attribute_in(&book, &seg, &scoped, mode(slice))?
+                rules::attribute_indexed(&book, &book.index, &seg, &scoped, mode(slice))?
             };
             if let Some(r) = &p.constraints {
                 if slice {
                     apply_corrections(
-                        ctx,
+                        inputs,
                         r,
                         p.accepted_cast.as_ref(),
                         &p.cast_candidates,
@@ -1001,7 +1002,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                     )?;
                 } else {
                     preserve_corrections(
-                        ctx,
+                        inputs,
                         r,
                         p.accepted_cast.as_ref(),
                         &p.cast_candidates,
@@ -1043,11 +1044,11 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
         }
         Parsed::Describe(p) => {
             if let Some(r) = &p.accepted_cast {
-                let _: Value = read(ctx, r, "whisperbook.cast_snapshot")?;
+                let _: Value = read(inputs, r, "whisperbook.cast_snapshot")?;
             }
-            validate_aux(ctx, &p.context, p.constraints.as_ref(), false)?;
-            let cast: Candidates = read(ctx, &p.cast_candidates, "whisperbook.cast_candidates")?;
-            let sets = validate_candidates(ctx, &cast)?;
+            validate_aux(inputs, &p.context, p.constraints.as_ref(), false)?;
+            let cast: Candidates = read(inputs, &p.cast_candidates, "whisperbook.cast_candidates")?;
+            let sets = validate_candidates(inputs, &cast)?;
             let candidate = cast
                 .candidates
                 .iter()
@@ -1142,21 +1143,20 @@ fn analysis_payload<T: serde::de::DeserializeOwned>(req: &Request) -> Result<(T,
     }
     Ok((decode(payload)?, slice))
 }
-/// Loads the analysed text. Whole-book mode reads the reading book. Slice mode reads
-/// the chapter slice and the declared context slices and nothing else; the result is a
-/// one-chapter view of the slice.
+/// Loads the analysed text with its block and chapter index. Whole-book mode takes the
+/// validated reading book of the invocation's input session. Slice mode reads the chapter
+/// slice and the declared context slices and nothing else; the result is a one-chapter
+/// view of the slice, held by the operation and not cached.
 fn load_text(
-    ctx: &ExecutionContext,
+    inputs: &mut InputSession<'_>,
     basis: &ArtifactRef,
     slice: bool,
     context: &[ArtifactRef],
-) -> Result<ReadingBook, Error> {
+) -> Result<Arc<ValidatedReading>, Error> {
     if !slice {
-        let book: ReadingBook = read(ctx, basis, "whisperbook.reading_book")?;
-        rules::validate_book(&book)?;
-        return Ok(book);
+        return inputs.reading(basis);
     }
-    let chapter: ChapterSlice = read(ctx, basis, "whisperbook.chapter_slice")?;
+    let chapter: ChapterSlice = read(inputs, basis, "whisperbook.chapter_slice")?;
     chapter.validate()?;
     if chapter.extent != "chapter" {
         return Err(Error::new(
@@ -1169,7 +1169,7 @@ fn load_text(
         .iter()
         .filter(|r| r.schema_id == "whisperbook.chapter_slice")
     {
-        let excerpt: ChapterSlice = read(ctx, r, "whisperbook.chapter_slice")?;
+        let excerpt: ChapterSlice = read(inputs, r, "whisperbook.chapter_slice")?;
         excerpt.validate()?;
         if let Some(repeated) = excerpt.blocks.iter().find(|b| own.contains(&b.block_id)) {
             return Err(Error::new(
@@ -1183,33 +1183,39 @@ fn load_text(
     }
     let book = chapter.as_book(basis);
     rules::validate_book(&book)?;
-    Ok(book)
+    Ok(Arc::new(ValidatedReading::new(book)))
 }
-/// Reads a segmentation of the matching mode. Version 2 is normalised into the shared
-/// struct with its slice reference in the `reading_book` field.
+/// Reads a segmentation of the matching mode and checks it against the analysed text.
+/// Whole-book mode takes it from the input session. Version 2 is normalised into the
+/// shared struct with its slice reference in the `reading_book` field.
 fn read_segmentation(
-    ctx: &ExecutionContext,
+    inputs: &mut InputSession<'_>,
     r: &ArtifactRef,
+    basis: &ArtifactRef,
+    book: &ValidatedReading,
     slice: bool,
-) -> Result<Segmentation, Error> {
+) -> Result<Arc<Segmentation>, Error> {
     if !slice {
-        return read(ctx, r, "whisperbook.segmentation");
+        return inputs.segmentation(r, basis);
     }
-    let v2: SegmentationV2 = read_v2(ctx, r, "whisperbook.segmentation")?;
-    Ok(Segmentation {
+    let v2: SegmentationV2 = read_v2(inputs, r, "whisperbook.segmentation")?;
+    let seg = Segmentation {
         schema_id: v2.schema_id,
         schema_version: v2.schema_version,
         reading_book: v2.chapter_slice,
         chapter_id: v2.chapter_id,
         spans: v2.spans,
-    })
+    };
+    rules::validate_segmentation_indexed(book, &book.index, &seg, basis)?;
+    Ok(Arc::new(seg))
 }
-/// Reads mentions of either version, normalised like `read_segmentation`.
-fn read_mentions(ctx: &ExecutionContext, r: &ArtifactRef) -> Result<Mentions, Error> {
+/// Reads mentions of either version without validating them; version 2 is normalised
+/// like a version 2 segmentation.
+fn read_mentions(inputs: &mut InputSession<'_>, r: &ArtifactRef) -> Result<Mentions, Error> {
     if r.schema_version != 2 {
-        return read(ctx, r, "whisperbook.mentions");
+        return read(inputs, r, "whisperbook.mentions");
     }
-    let v2: MentionsV2 = read_v2(ctx, r, "whisperbook.mentions")?;
+    let v2: MentionsV2 = read_v2(inputs, r, "whisperbook.mentions")?;
     Ok(Mentions {
         schema_id: v2.schema_id,
         schema_version: v2.schema_version,
@@ -1221,7 +1227,7 @@ fn read_mentions(ctx: &ExecutionContext, r: &ArtifactRef) -> Result<Mentions, Er
 }
 /// Version 2 artifacts replace `reading_book` with `chapter_slice` and must not carry both.
 fn read_v2<T: serde::de::DeserializeOwned>(
-    ctx: &ExecutionContext,
+    inputs: &mut InputSession<'_>,
     r: &ArtifactRef,
     schema: &str,
 ) -> Result<T, Error> {
@@ -1231,7 +1237,7 @@ fn read_v2<T: serde::de::DeserializeOwned>(
             format!("chapter-slice analysis needs {schema} version 2"),
         ));
     }
-    let value: Value = read(ctx, r, schema)?;
+    let value: Value = read(inputs, r, schema)?;
     if value.get("reading_book").is_some() {
         return Err(Error::new(
             "invalid_artifact",
@@ -1241,16 +1247,16 @@ fn read_v2<T: serde::de::DeserializeOwned>(
     decode(value)
 }
 fn validate_aux(
-    ctx: &ExecutionContext,
+    inputs: &mut InputSession<'_>,
     context: &[ArtifactRef],
     constraints: Option<&ArtifactRef>,
     slice: bool,
 ) -> Result<(), Error> {
     for r in context {
-        ctx.read_json(r)?;
+        inputs.verify(r)?;
     }
     if let Some(r) = constraints {
-        let value: Value = read(ctx, r, "whisperbook.corrections")?;
+        let value: Value = read(inputs, r, "whisperbook.corrections")?;
         let entries = value
             .get("corrections")
             .and_then(Value::as_array)
@@ -1287,7 +1293,7 @@ enum Placement {
     SpanId,
 }
 fn preserve_corrections(
-    ctx: &ExecutionContext,
+    inputs: &mut InputSession<'_>,
     r: &ArtifactRef,
     accepted_cast: Option<&ArtifactRef>,
     candidates_ref: &ArtifactRef,
@@ -1296,7 +1302,7 @@ fn preserve_corrections(
     decisions: &mut [Value],
 ) -> Result<(), Error> {
     apply_corrections(
-        ctx,
+        inputs,
         r,
         accepted_cast,
         candidates_ref,
@@ -1308,7 +1314,7 @@ fn preserve_corrections(
 }
 #[allow(clippy::too_many_arguments)]
 fn apply_corrections(
-    ctx: &ExecutionContext,
+    inputs: &mut InputSession<'_>,
     r: &ArtifactRef,
     accepted_cast: Option<&ArtifactRef>,
     candidates_ref: &ArtifactRef,
@@ -1317,12 +1323,12 @@ fn apply_corrections(
     decisions: &mut [Value],
     placement: Placement,
 ) -> Result<(), Error> {
-    let corrections: Value = read(ctx, r, "whisperbook.corrections")?;
+    let corrections: Value = read(inputs, r, "whisperbook.corrections")?;
     let accepted = match accepted_cast {
-        Some(r) => Some(read::<Value>(ctx, r, "whisperbook.cast_snapshot")?),
+        Some(r) => Some(read::<Value>(inputs, r, "whisperbook.cast_snapshot")?),
         None => None,
     };
-    let cast: Candidates = read(ctx, candidates_ref, "whisperbook.cast_candidates")?;
+    let cast: Candidates = read(inputs, candidates_ref, "whisperbook.cast_candidates")?;
     if let (Some(base), Some(snapshot)) = (&cast.base_cast, accepted_cast) {
         if base != snapshot {
             return Err(Error::new(
@@ -1332,7 +1338,7 @@ fn apply_corrections(
         }
     }
     let raw: Option<Value> = match placement {
-        Placement::Anchored => Some(read(ctx, &book.raw_book, "whisperbook.raw_book")?),
+        Placement::Anchored => Some(read(inputs, &book.raw_book, "whisperbook.raw_book")?),
         Placement::SpanId => None,
     };
     let source = raw.as_ref().and_then(|raw| raw.get("source_snapshot"));
@@ -1424,20 +1430,33 @@ fn apply_corrections(
     Ok(())
 }
 
-fn validated_mentions(ctx: &ExecutionContext, r: &ArtifactRef) -> Result<Mentions, Error> {
-    let mentions = read_mentions(ctx, r)?;
-    let slice = r.schema_version == 2;
-    let book = load_text(ctx, &mentions.reading_book, slice, &[])?;
-    let seg = read_segmentation(ctx, &mentions.segmentation, slice)?;
-    rules::validate_segmentation(&book, &seg, &mentions.reading_book)?;
-    rules::validate_mentions(&book, &seg, &mentions)?;
-    Ok(mentions)
+/// Reads and fully validates one mention set. Version 1 comes from the input session,
+/// which holds the validated reading book, segmentation and mention set for the whole
+/// invocation; version 2 is checked against its own chapter slice and segmentation.
+fn validated_mentions(
+    inputs: &mut InputSession<'_>,
+    r: &ArtifactRef,
+) -> Result<Arc<Mentions>, Error> {
+    if r.schema_version != 2 {
+        return inputs.mentions(r);
+    }
+    let mentions = read_mentions(inputs, r)?;
+    let book = load_text(inputs, &mentions.reading_book, true, &[])?;
+    let seg = read_segmentation(
+        inputs,
+        &mentions.segmentation,
+        &mentions.reading_book,
+        &book,
+        true,
+    )?;
+    rules::validate_mentions(&book, &book.index, &seg, &mentions)?;
+    Ok(Arc::new(mentions))
 }
 // Only explicit mention evidence scopes a name cluster to a chapter. Identical
 // labels in another chapter are not proof of the same character.
 fn chapter_candidates(
     cast: &Candidates,
-    sets: &HashMap<ArtifactRef, Mentions>,
+    sets: &HashMap<ArtifactRef, Arc<Mentions>>,
     reading: &ArtifactRef,
     chapter: &str,
 ) -> Candidates {
@@ -1449,23 +1468,33 @@ fn chapter_candidates(
                 .is_some_and(|m| m.reading_book == *reading && m.chapter_id == chapter)
         })
         .collect();
-    let mut result = cast.clone();
-    result.candidates.retain(|candidate| {
-        candidate
-            .evidence
+    Candidates {
+        schema_id: cast.schema_id.clone(),
+        schema_version: cast.schema_version,
+        mention_sets: cast.mention_sets.clone(),
+        base_cast: cast.base_cast.clone(),
+        candidates: cast
+            .candidates
             .iter()
-            .any(|e| scoped_sets.contains(&e.mentions))
-    });
-    result
+            .filter(|candidate| {
+                candidate
+                    .evidence
+                    .iter()
+                    .any(|e| scoped_sets.contains(&e.mentions))
+            })
+            .cloned()
+            .collect(),
+    }
 }
-/// Reads and fully validates every mention set a candidate proposal names.
+/// Reads and fully validates every mention set a candidate proposal names, and returns
+/// them so that scoping and description do not read them again.
 fn validate_candidates(
-    ctx: &ExecutionContext,
+    inputs: &mut InputSession<'_>,
     cast: &Candidates,
-) -> Result<HashMap<ArtifactRef, Mentions>, Error> {
+) -> Result<HashMap<ArtifactRef, Arc<Mentions>>, Error> {
     let mut sets = HashMap::new();
     for r in &cast.mention_sets {
-        sets.insert(r.clone(), validated_mentions(ctx, r)?);
+        sets.insert(r.clone(), validated_mentions(inputs, r)?);
     }
     validate_candidate_evidence(cast, &sets)?;
     Ok(sets)
@@ -1475,28 +1504,40 @@ fn validate_candidates(
 /// are not part of the request. The set of the analysed slice is validated against the
 /// slice and segmentation that are; the evidence of the others is checked by value.
 fn slice_mention_sets(
-    ctx: &ExecutionContext,
+    inputs: &mut InputSession<'_>,
     cast: &Candidates,
     analysed: &ArtifactRef,
     segmentation: &ArtifactRef,
-    book: &ReadingBook,
+    book: &ValidatedReading,
     seg: &Segmentation,
-) -> Result<HashMap<ArtifactRef, Mentions>, Error> {
+) -> Result<HashMap<ArtifactRef, Arc<Mentions>>, Error> {
     let mut sets = HashMap::new();
     for r in &cast.mention_sets {
-        let mentions = read_mentions(ctx, r)?;
+        let mentions = read_mentions(inputs, r)?;
         if mentions.reading_book == *analysed && mentions.segmentation == *segmentation {
-            rules::validate_mentions(book, seg, &mentions)?;
+            rules::validate_mentions(book, &book.index, seg, &mentions)?;
         }
-        sets.insert(r.clone(), mentions);
+        sets.insert(r.clone(), Arc::new(mentions));
     }
     validate_candidate_evidence(cast, &sets)?;
     Ok(sets)
 }
 fn validate_candidate_evidence(
     cast: &Candidates,
-    sets: &HashMap<ArtifactRef, Mentions>,
+    sets: &HashMap<ArtifactRef, Arc<Mentions>>,
 ) -> Result<(), Error> {
+    // Mention ids are indexed once per set. The first mention of an id is the one found,
+    // as a scan would: the sets of other chapters reach slice mode unvalidated.
+    let mention_indexes: HashMap<&ArtifactRef, (u32, HashMap<&str, &Mention>)> = sets
+        .iter()
+        .map(|(r, set)| {
+            let mut index = HashMap::with_capacity(set.mentions.len());
+            for m in &set.mentions {
+                index.entry(m.mention_id.as_str()).or_insert(m);
+            }
+            (r, (set.schema_version, index))
+        })
+        .collect();
     let mut ids = HashSet::new();
     for c in &cast.candidates {
         if !ids.insert(&c.candidate_id) || c.labels.is_empty() || c.evidence.is_empty() {
@@ -1505,31 +1546,23 @@ fn validate_candidate_evidence(
                 "candidate missing labels/evidence or duplicate ID",
             ));
         }
+        let labels: HashSet<_> = c.labels.iter().map(|l| l.to_lowercase()).collect();
         for e in &c.evidence {
-            let set = sets.get(&e.mentions).ok_or_else(|| {
+            let (version, set) = mention_indexes.get(&e.mentions).ok_or_else(|| {
                 Error::new(
                     "invalid_artifact",
                     "candidate evidence outside mention_sets",
                 )
             })?;
-            let m = set
-                .mentions
-                .iter()
-                .find(|m| m.mention_id == e.mention_id)
-                .ok_or_else(|| {
-                    Error::new("invalid_artifact", "candidate evidence missing mention")
-                })?;
+            let m = set.get(e.mention_id.as_str()).ok_or_else(|| {
+                Error::new("invalid_artifact", "candidate evidence missing mention")
+            })?;
             // A description is evidence only in slice mode, and only for a candidate that
             // stays inside the one chapter (mention set) that carries it.
             let described = m.kind == "description"
-                && set.schema_version == 2
+                && *version == 2
                 && c.evidence.iter().all(|other| other.mentions == e.mentions);
-            if (m.kind != "name" && !described)
-                || !c
-                    .labels
-                    .iter()
-                    .any(|l| l.to_lowercase() == m.text.to_lowercase())
-            {
+            if (m.kind != "name" && !described) || !labels.contains(&m.text.to_lowercase()) {
                 return Err(Error::new(
                     "invalid_artifact",
                     "candidate label lacks name evidence",
@@ -1620,8 +1653,9 @@ mod correction_tests {
             ],
         )
         .unwrap();
+        let mut inputs = InputSession::new(&ctx);
         preserve_corrections(
-            &ctx,
+            &mut inputs,
             &corrections,
             Some(&accepted),
             &candidates,
@@ -1657,3 +1691,6 @@ mod wire_error_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod input_tests;
