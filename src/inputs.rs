@@ -3,7 +3,7 @@ use crate::{rules, store::VerifiedInputs, *};
 use std::{
     collections::{HashMap, VecDeque},
     ops::Deref,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 pub(crate) struct ValidatedReading {
@@ -21,6 +21,10 @@ pub(crate) struct InputSession<'a> {
     context: &'a ExecutionContext,
     pub(crate) verified: VerifiedInputs<'a>,
     typed: HashMap<ArtifactRef, CachedInput>,
+    // Eviction must not duplicate immutable data still held by this operation
+    // (e.g. attribute's outer book). Weak references retain no book contents.
+    // Keys are bounded by the invocation's at most 1024 declared grants.
+    active: HashMap<ArtifactRef, WeakInput>,
     order: VecDeque<ArtifactRef>,
     cached_bytes: usize,
     cache_limit: usize,
@@ -31,12 +35,14 @@ impl<'a> InputSession<'a> {
             context,
             verified: VerifiedInputs::new(context),
             typed: HashMap::new(),
+            active: HashMap::new(),
             order: VecDeque::new(),
             cached_bytes: 0,
             cache_limit: 128 * 1024 * 1024,
         }
     }
     fn cache(&mut self, r: &ArtifactRef, value: TypedInput, bytes: usize) {
+        self.active.insert(r.clone(), value.downgrade());
         // Include both owned cache keys, Arc counters and conservative hash/
         // queue allocation overhead, in addition to typed data and indexes.
         let bytes = bytes + 2 * reference_bytes(r) + 1024;
@@ -52,6 +58,14 @@ impl<'a> InputSession<'a> {
         self.cached_bytes += bytes;
         self.order.push_back(r.clone());
         self.typed.insert(r.clone(), CachedInput { value, bytes });
+    }
+    #[cfg(test)]
+    pub(crate) fn set_test_cache_limit(&mut self, bytes: usize) {
+        self.cache_limit = bytes;
+    }
+    #[cfg(test)]
+    pub(crate) fn test_cached_bytes(&self) -> usize {
+        self.cached_bytes
     }
     pub(crate) fn read<T: serde::de::DeserializeOwned>(
         &mut self,
@@ -75,6 +89,11 @@ impl<'a> InputSession<'a> {
         }) = self.typed.get(r)
         {
             return Ok(book.clone());
+        }
+        if let Some(WeakInput::Reading(book)) = self.active.get(r) {
+            if let Some(book) = book.upgrade() {
+                return Ok(book);
+            }
         }
         let book: ReadingBook = self.read(r, "whisperbook.reading_book")?;
         rules::validate_book(&book)?;
@@ -108,6 +127,17 @@ impl<'a> InputSession<'a> {
             }
             return Ok(seg.clone());
         }
+        if let Some(WeakInput::Segmentation(seg)) = self.active.get(r) {
+            if let Some(seg) = seg.upgrade() {
+                if &seg.reading_book != reading {
+                    return Err(Error::new(
+                        "incompatible_inputs",
+                        "segmentation belongs to another reading book",
+                    ));
+                }
+                return Ok(seg);
+            }
+        }
         let seg: Segmentation = self.read(r, "whisperbook.segmentation")?;
         let book = self.reading(reading)?;
         rules::validate_segmentation_indexed(&book, &book.index, &seg, reading)?;
@@ -128,6 +158,11 @@ impl<'a> InputSession<'a> {
         }) = self.typed.get(r)
         {
             return Ok(mentions.clone());
+        }
+        if let Some(WeakInput::Mentions(mentions)) = self.active.get(r) {
+            if let Some(mentions) = mentions.upgrade() {
+                return Ok(mentions);
+            }
         }
         let mentions: Mentions = self.read(r, "whisperbook.mentions")?;
         let book = self.reading(&mentions.reading_book)?;
@@ -150,6 +185,20 @@ enum TypedInput {
     Reading(Arc<ValidatedReading>),
     Segmentation(Arc<Segmentation>),
     Mentions(Arc<Mentions>),
+}
+impl TypedInput {
+    fn downgrade(&self) -> WeakInput {
+        match self {
+            Self::Reading(book) => WeakInput::Reading(Arc::downgrade(book)),
+            Self::Segmentation(seg) => WeakInput::Segmentation(Arc::downgrade(seg)),
+            Self::Mentions(mentions) => WeakInput::Mentions(Arc::downgrade(mentions)),
+        }
+    }
+}
+enum WeakInput {
+    Reading(Weak<ValidatedReading>),
+    Segmentation(Weak<Segmentation>),
+    Mentions(Weak<Mentions>),
 }
 struct CachedInput {
     value: TypedInput,
@@ -372,5 +421,140 @@ mod cache_tests {
         );
         assert_eq!(uncached.cached_bytes, 0);
         assert!(uncached.typed.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod active_owner_tests {
+    use super::*;
+
+    #[test]
+    fn active_validated_inputs_survive_cache_eviction_and_oversize_bypass() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ExecutionContext::new(dir.path(), vec![]).unwrap();
+        let source = writer
+            .write_json(
+                "whisperbook.source_snapshot",
+                &json!({"schema_id":"whisperbook.source_snapshot","schema_version":1}),
+            )
+            .unwrap();
+        let raw=writer.write_json("whisperbook.raw_book",&json!({"schema_id":"whisperbook.raw_book","schema_version":1,"source_snapshot":source})).unwrap();
+        let book = ReadingBook {
+            schema_id: "whisperbook.reading_book".into(),
+            schema_version: 1,
+            raw_book: raw.clone(),
+            source_map: vec![],
+            language: "en".into(),
+            chapters: vec![Chapter {
+                chapter_id: "ch".into(),
+                title: "Synthetic".into(),
+                block_ids: vec!["b".into()],
+            }],
+            blocks: vec![Block {
+                block_id: "b".into(),
+                text: format!("Alice {}", "narration ".repeat(1024)),
+                role: "narration".into(),
+                source_ranges: vec![],
+            }],
+            coverage: json!({"status":"partial"}),
+        };
+        let reading = writer
+            .write_json("whisperbook.reading_book", &book)
+            .unwrap();
+        let segmentation = writer
+            .write_json(
+                "whisperbook.segmentation",
+                &Segmentation {
+                    schema_id: "whisperbook.segmentation".into(),
+                    schema_version: 1,
+                    reading_book: reading.clone(),
+                    chapter_id: "ch".into(),
+                    spans: vec![Span {
+                        span_id: "s".into(),
+                        block_id: "b".into(),
+                        range: Range { start: 0, end: 5 },
+                        kind: "narration".into(),
+                    }],
+                },
+            )
+            .unwrap();
+        let mentions = writer
+            .write_json(
+                "whisperbook.mentions",
+                &Mentions {
+                    schema_id: "whisperbook.mentions".into(),
+                    schema_version: 1,
+                    reading_book: reading.clone(),
+                    segmentation: segmentation.clone(),
+                    chapter_id: "ch".into(),
+                    mentions: vec![Mention {
+                        mention_id: "m".into(),
+                        block_id: "b".into(),
+                        range: Range { start: 0, end: 5 },
+                        text: "Alice".into(),
+                        kind: "name".into(),
+                    }],
+                },
+            )
+            .unwrap();
+        let mut other_book = book.clone();
+        other_book.chapters[0].title = "Another synthetic reading".into();
+        let other = writer
+            .write_json("whisperbook.reading_book", &other_book)
+            .unwrap();
+        let ctx = ExecutionContext::new(
+            dir.path(),
+            vec![
+                source,
+                raw,
+                reading.clone(),
+                segmentation.clone(),
+                mentions.clone(),
+                other.clone(),
+            ],
+        )
+        .unwrap();
+        for oversized in [false, true] {
+            let mut inputs = InputSession::new(&ctx);
+            let book = inputs.reading(&reading).unwrap();
+            inputs.cache_limit = if oversized {
+                1
+            } else {
+                inputs.typed[&reading].bytes + 64
+            };
+            if oversized {
+                inputs.typed.clear();
+                inputs.order.clear();
+                inputs.cached_bytes = 0;
+            }
+            let seg = inputs.segmentation(&segmentation, &reading).unwrap();
+            let mention_set = inputs.mentions(&mentions).unwrap();
+            let pressure = inputs.reading(&other).unwrap();
+            assert!(!inputs.typed.contains_key(&reading));
+            assert!(Arc::ptr_eq(&book, &inputs.reading(&reading).unwrap()));
+            assert!(Arc::ptr_eq(
+                &seg,
+                &inputs.segmentation(&segmentation, &reading).unwrap()
+            ));
+            assert!(Arc::ptr_eq(
+                &mention_set,
+                &inputs.mentions(&mentions).unwrap()
+            ));
+            assert_eq!(inputs.verified.reads[&reading], 1);
+            assert!(inputs.cached_bytes <= inputs.cache_limit);
+            ctx.cancelled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(matches!(inputs.reading(&reading),Err(Error {code,..}) if code=="cancelled"));
+            ctx.cancelled
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            drop((book, seg, mention_set, pressure));
+            inputs.typed.clear();
+            inputs.order.clear();
+            inputs.cached_bytes = 0;
+            // Weak receipts keep no contents alive; an ownerless miss verifies
+            // and decodes again instead of relying on stale cached state.
+            inputs.reading(&reading).unwrap();
+            assert_eq!(inputs.verified.reads[&reading], 2);
+        }
     }
 }

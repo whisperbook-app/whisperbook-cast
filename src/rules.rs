@@ -178,17 +178,23 @@ fn id(prefix: &str, parts: &[&str]) -> String {
 }
 
 pub(crate) fn segment(book: &ReadingBook, chapter_id: &str) -> Result<Vec<Span>, Error> {
+    segment_indexed(book, &BookIndex::new(book), chapter_id)
+}
+pub(crate) fn segment_indexed(
+    book: &ReadingBook,
+    index: &BookIndex,
+    chapter_id: &str,
+) -> Result<Vec<Span>, Error> {
     let chapter = book
         .chapters
         .iter()
         .find(|c| c.chapter_id == chapter_id)
         .ok_or_else(|| Error::new("invalid_request", "chapter_id not found"))?;
     let mut spans = vec![];
+    let tags = french_tags();
     for bid in &chapter.block_ids {
-        let b = book
-            .blocks
-            .iter()
-            .find(|b| &b.block_id == bid)
+        let b = index
+            .block(book, bid)
             .ok_or_else(|| Error::new("invalid_artifact", "chapter block missing"))?;
         if b.text.is_empty() {
             continue;
@@ -229,7 +235,6 @@ pub(crate) fn segment(book: &ReadingBook, chapter_id: &str) -> Result<Vec<Span>,
             line_start += line.len();
         }
         // Explicit French reporting clauses inside guillemets/dash speech are narration.
-        let tags = french_tags();
         for m in tags.find_iter(&b.text) {
             if dialogue[m.start()..m.end()].iter().any(|v| *v) {
                 dialogue[m.start()..m.end()].fill(false);
@@ -247,22 +252,25 @@ pub(crate) fn segment(book: &ReadingBook, chapter_id: &str) -> Result<Vec<Span>,
         spans.push(make_span(b, start, b.text.len(), state));
     }
     let mut sentences = vec![];
+    let mut previous_block = None;
+    let mut closing_quotes = HashSet::new();
     for span in spans {
-        let block = book
-            .blocks
-            .iter()
-            .find(|b| b.block_id == span.block_id)
-            .unwrap();
-        sentences.extend(split_sentences(block, &span));
+        let block = index.block(book, &span.block_id).unwrap();
+        // Preliminary spans are emitted in block order. Retain quote positions
+        // only for the current block, so long alternating speech stays linear.
+        if previous_block != Some(block.block_id.as_str()) {
+            closing_quotes = closing_quote_positions(&block.text);
+            previous_block = Some(block.block_id.as_str());
+        }
+        sentences.extend(split_sentences(block, &span, &closing_quotes));
     }
     Ok(sentences)
 }
-fn split_sentences(block: &Block, span: &Span) -> Vec<Span> {
+fn split_sentences(block: &Block, span: &Span, closing_quotes: &HashSet<usize>) -> Vec<Span> {
     let text = &block.text[span.range.start..span.range.end];
     let chars: Vec<_> = text.char_indices().collect();
     // French typography permits whitespace before closing guillemets. Track
     // actual closers so a following opening quotation stays with its own sentence.
-    let closing_quotes = closing_quote_positions(&block.text);
     let is_closing = |index: usize| closing_quotes.contains(&(span.range.start + chars[index].0));
     let mut cuts = vec![];
     for (i, (pos, c)) in chars.iter().enumerate() {
@@ -273,7 +281,7 @@ fn split_sentences(block: &Block, span: &Span) -> Vec<Span> {
             let before = &text[..*pos];
             let word = before
                 .split_whitespace()
-                .last()
+                .next_back()
                 .unwrap_or("")
                 .to_lowercase();
             if matches!(
@@ -476,10 +484,18 @@ fn stopped(t: &str) -> bool {
     )
 }
 pub(crate) fn mentions(book: &ReadingBook, seg: &Segmentation) -> Result<Vec<Mention>, Error> {
+    mentions_indexed(book, &BookIndex::new(book), seg)
+}
+pub(crate) fn mentions_indexed(
+    book: &ReadingBook,
+    index: &BookIndex,
+    seg: &Segmentation,
+) -> Result<Vec<Mention>, Error> {
     let names = Regex::new(name_pattern()).unwrap();
     let pronouns =
         Regex::new(r"(?i)\b(?:I|he|she|they|we|you|je|il|elle|ils|elles|nous|vous|tu)\b").unwrap();
     let mut out = vec![];
+    let span_blocks: HashSet<_> = seg.spans.iter().map(|s| s.block_id.as_str()).collect();
     for bid in &book
         .chapters
         .iter()
@@ -487,8 +503,8 @@ pub(crate) fn mentions(book: &ReadingBook, seg: &Segmentation) -> Result<Vec<Men
         .unwrap()
         .block_ids
     {
-        let b = book.blocks.iter().find(|b| &b.block_id == bid).unwrap();
-        if !cast_source_block(b) || !seg.spans.iter().any(|s| s.block_id == *bid) {
+        let b = index.block(book, bid).unwrap();
+        if !cast_source_block(b) || !span_blocks.contains(bid.as_str()) {
             continue;
         }
         for m in names.find_iter(&b.text) {
@@ -624,27 +640,42 @@ pub(crate) fn attribute(
     seg: &Segmentation,
     cast: &Candidates,
 ) -> Result<Vec<Value>, Error> {
+    attribute_indexed(book, &BookIndex::new(book), seg, cast)
+}
+pub(crate) fn attribute_indexed(
+    book: &ReadingBook,
+    index: &BookIndex,
+    seg: &Segmentation,
+    cast: &Candidates,
+) -> Result<Vec<Value>, Error> {
+    // Each normalized label keeps candidate order and contributes each
+    // candidate only once, exactly like the previous labels.iter().any().
+    let mut labels: HashMap<String, Vec<&Candidate>> = HashMap::new();
+    for candidate in &cast.candidates {
+        let mut seen = HashSet::new();
+        for label in &candidate.labels {
+            let normalized = label.to_lowercase();
+            if seen.insert(normalized.clone()) {
+                labels.entry(normalized).or_default().push(candidate);
+            }
+        }
+    }
     let mut out = vec![];
-    for (i, s) in seg.spans.iter().enumerate() {
+    let mut i = 0;
+    while i < seg.spans.len() {
+        let s = &seg.spans[i];
         if s.kind == "narration" {
             out.push(json!({"span_id":s.span_id,"speaker_kind":"narrator","confidence":null,"alternatives":[],"evidence":[]}));
+            i += 1;
             continue;
         }
-        let b = book
-            .blocks
-            .iter()
-            .find(|b| b.block_id == s.block_id)
-            .unwrap();
+        let b = index.block(book, &s.block_id).unwrap();
         let mut subjects = vec![];
         // Only adjacent reporting narration, never names inside quoted speech.
-        let mut run_start = i;
+        // All sentences in one same-block dialogue run share the same
+        // reporting boundaries. Find and classify those boundaries once.
+        let run_start = i;
         let mut run_end = i;
-        while run_start > 0
-            && seg.spans[run_start - 1].block_id == s.block_id
-            && seg.spans[run_start - 1].kind == "dialogue"
-        {
-            run_start -= 1;
-        }
         while run_end + 1 < seg.spans.len()
             && seg.spans[run_end + 1].block_id == s.block_id
             && seg.spans[run_end + 1].kind == "dialogue"
@@ -682,23 +713,26 @@ pub(crate) fn attribute(
         }
         let mut matches = vec![];
         for (name, r) in subjects {
-            for c in &cast.candidates {
-                if c.labels
-                    .iter()
-                    .any(|l| l.to_lowercase() == name.to_lowercase())
-                {
-                    matches.push((c.candidate_id.clone(), r.clone()));
+            if let Some(candidates) = labels.get(&name.to_lowercase()) {
+                for candidate in candidates {
+                    matches.push((candidate.candidate_id.clone(), r.clone()));
                 }
             }
         }
         matches.sort_by(|a, b| (&a.0, a.1.start).cmp(&(&b.0, b.1.start)));
         matches.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
         let unique: HashSet<_> = matches.iter().map(|m| &m.0).collect();
-        if unique.len() == 1 {
-            out.push(json!({"span_id":s.span_id,"speaker_kind":"candidate","candidate_id":matches[0].0,"confidence":null,"alternatives":[],"evidence":matches.iter().map(|m|json!({"block_id":s.block_id,"range":m.1})).collect::<Vec<_>>()}));
+        let template = if unique.len() == 1 {
+            json!({"span_id":s.span_id,"speaker_kind":"candidate","candidate_id":matches[0].0,"confidence":null,"alternatives":[],"evidence":matches.iter().map(|m|json!({"block_id":s.block_id,"range":m.1})).collect::<Vec<_>>()})
         } else {
-            out.push(json!({"span_id":s.span_id,"speaker_kind":"unknown","confidence":null,"alternatives":matches.iter().map(|m|json!({"candidate_id":m.0,"confidence":null})).collect::<Vec<_>>(),"evidence":matches.iter().map(|m|json!({"block_id":s.block_id,"range":m.1})).collect::<Vec<_>>()}));
+            json!({"span_id":s.span_id,"speaker_kind":"unknown","confidence":null,"alternatives":matches.iter().map(|m|json!({"candidate_id":m.0,"confidence":null})).collect::<Vec<_>>(),"evidence":matches.iter().map(|m|json!({"block_id":s.block_id,"range":m.1})).collect::<Vec<_>>()} )
+        };
+        for span in &seg.spans[run_start..=run_end] {
+            let mut decision = template.clone();
+            decision["span_id"] = json!(span.span_id);
+            out.push(decision);
         }
+        i = run_end + 1;
     }
     Ok(out)
 }
@@ -838,3 +872,7 @@ mod tests {
         assert_eq!(c.candidates.len(), 3);
     }
 }
+
+#[cfg(test)]
+#[path = "rules_perf_tests.rs"]
+mod performance_tests;

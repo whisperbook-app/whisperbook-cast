@@ -521,7 +521,7 @@ fn run_with_inputs(
             let p: SegmentPayload = decode(req.payload.clone())?;
             validate_aux(inputs, &p.context, p.constraints.as_ref())?;
             let book = inputs.reading(&p.reading_book)?;
-            let spans = rules::segment(&book, &p.chapter_id)?;
+            let spans = rules::segment_indexed(&book, &book.index, &p.chapter_id)?;
             ctx.write_json(
                 "whisperbook.segmentation",
                 &Segmentation {
@@ -538,7 +538,7 @@ fn run_with_inputs(
             validate_aux(inputs, &p.context, p.constraints.as_ref())?;
             let book = inputs.reading(&p.reading_book)?;
             let seg = inputs.segmentation(&p.segmentation, &p.reading_book)?;
-            let mentions = rules::mentions(&book, &seg)?;
+            let mentions = rules::mentions_indexed(&book, &book.index, &seg)?;
             ctx.write_json(
                 "whisperbook.mentions",
                 &Mentions {
@@ -609,7 +609,7 @@ fn run_with_inputs(
                     })
                     .collect::<Result<Vec<_>, _>>()?
             } else {
-                rules::attribute(&book, &seg, &scoped)?
+                rules::attribute_indexed(&book, &book.index, &seg, &scoped)?
             };
             if let Some(r) = &p.constraints {
                 preserve_corrections(
@@ -832,20 +832,41 @@ fn chapter_candidates(
             scoped_sets.insert(reference.clone());
         }
     }
-    let mut result = cast.clone();
-    result.candidates.retain(|candidate| {
-        candidate
-            .evidence
+    Ok(Candidates {
+        schema_id: cast.schema_id.clone(),
+        schema_version: cast.schema_version,
+        mention_sets: cast.mention_sets.clone(),
+        base_cast: cast.base_cast.clone(),
+        candidates: cast
+            .candidates
             .iter()
-            .any(|e| scoped_sets.contains(&e.mentions))
-    });
-    Ok(result)
+            .filter(|candidate| {
+                candidate
+                    .evidence
+                    .iter()
+                    .any(|e| scoped_sets.contains(&e.mentions))
+            })
+            .cloned()
+            .collect(),
+    })
 }
 fn validate_candidates(inputs: &mut InputSession<'_>, cast: &Candidates) -> Result<(), Error> {
     let mut sets = std::collections::HashMap::new();
     for r in &cast.mention_sets {
         sets.insert(r.clone(), validated_mentions(inputs, r)?);
     }
+    let mention_indexes: std::collections::HashMap<_, _> = sets
+        .iter()
+        .map(|(r, set)| {
+            (
+                r.clone(),
+                set.mentions
+                    .iter()
+                    .map(|m| (m.mention_id.as_str(), m))
+                    .collect::<std::collections::HashMap<_, _>>(),
+            )
+        })
+        .collect();
     let mut ids = std::collections::HashSet::new();
     for c in &cast.candidates {
         if !ids.insert(&c.candidate_id) || c.labels.is_empty() || c.evidence.is_empty() {
@@ -854,26 +875,19 @@ fn validate_candidates(inputs: &mut InputSession<'_>, cast: &Candidates) -> Resu
                 "candidate missing labels/evidence or duplicate ID",
             ));
         }
+        let labels: std::collections::HashSet<_> =
+            c.labels.iter().map(|l| l.to_lowercase()).collect();
         for e in &c.evidence {
-            let set = sets.get(&e.mentions).ok_or_else(|| {
+            let set = mention_indexes.get(&e.mentions).ok_or_else(|| {
                 Error::new(
                     "invalid_artifact",
                     "candidate evidence outside mention_sets",
                 )
             })?;
-            let m = set
-                .mentions
-                .iter()
-                .find(|m| m.mention_id == e.mention_id)
-                .ok_or_else(|| {
-                    Error::new("invalid_artifact", "candidate evidence missing mention")
-                })?;
-            if m.kind != "name"
-                || !c
-                    .labels
-                    .iter()
-                    .any(|l| l.to_lowercase() == m.text.to_lowercase())
-            {
+            let m = set.get(e.mention_id.as_str()).ok_or_else(|| {
+                Error::new("invalid_artifact", "candidate evidence missing mention")
+            })?;
+            if m.kind != "name" || !labels.contains(&m.text.to_lowercase()) {
                 return Err(Error::new(
                     "invalid_artifact",
                     "candidate label lacks name evidence",

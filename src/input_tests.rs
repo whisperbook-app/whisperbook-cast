@@ -215,3 +215,72 @@ fn unrelated_chapter_invalid_ranges_and_mention_text_are_still_rejected() {
             .contains(if bad_span { "span" } else { "mention evidence" }));
     }
 }
+
+/// Run explicitly when profiling large-book cache behavior; the normal suite
+/// uses the small deterministic ownership/eviction regression in inputs.rs.
+#[test]
+#[ignore = "large synthetic cache diagnostic; run explicitly with --release"]
+fn real_shape_global_evidence_reuses_one_actively_held_reading() {
+    let mut f = BookFixture::new();
+    f.book.blocks[0].text = format!("Alice {}", "narration ".repeat(2_500_000));
+    f.reading = f.put("whisperbook.reading_book", &f.book.clone());
+    let mut sets = vec![];
+    for chapter in 0..36 {
+        let mut seg = f.segments[chapter].1.clone();
+        seg.reading_book = f.reading.clone();
+        let seg_ref = f.put("whisperbook.segmentation", &seg);
+        f.segments[chapter] = (seg_ref.clone(), seg);
+        let count = if chapter == 0 {
+            99_834
+        } else {
+            842 + usize::from(chapter <= 32)
+        };
+        let mentions = Mentions {
+            schema_id: "whisperbook.mentions".into(),
+            schema_version: 1,
+            reading_book: f.reading.clone(),
+            segmentation: seg_ref,
+            chapter_id: format!("ch{chapter}"),
+            mentions: (0..count)
+                .map(|i| Mention {
+                    mention_id: format!("m{chapter}-{i}"),
+                    block_id: format!("b{chapter}"),
+                    range: Range { start: 0, end: 5 },
+                    text: "Alice".into(),
+                    kind: "name".into(),
+                })
+                .collect(),
+        };
+        let r = f.put("whisperbook.mentions", &mentions);
+        sets.push(r);
+    }
+    let mut cast = Candidates {
+        schema_id: "whisperbook.cast_candidates".into(),
+        schema_version: 1,
+        mention_sets: sets.clone(),
+        base_cast: None,
+        candidates: (0..9_673)
+            .map(|i| Candidate {
+                candidate_id: format!("candidate-{i}"),
+                labels: vec!["Alice".into()],
+                evidence: vec![],
+            })
+            .collect(),
+    };
+    for i in 0..51_536 {
+        cast.candidates[i % 9_673].evidence.push(CandidateEvidence {
+            mentions: sets[0].clone(),
+            mention_id: format!("m0-{}", (i * 7919) % 99_834),
+        });
+    }
+    f.candidates.0 = f.put("whisperbook.cast_candidates", &cast);
+    let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
+    let mut inputs = InputSession::new(&ctx);
+    inputs.set_test_cache_limit(1);
+    let started = std::time::Instant::now();
+    let (output, _) = run_with_inputs(&f.request(35), &ctx, &mut inputs).unwrap();
+    assert_eq!(inputs.verified.reads[&f.reading], 1);
+    assert_eq!(inputs.test_cached_bytes(), 0);
+    assert_eq!(cast.mention_sets.len(), 36);
+    println!("synthetic_shape reading_bytes={} mentions=129336 candidates=9673 evidence=51536 typed_cache_budget=1 reading_reads={} seconds={:.6} output_sha256={}",f.reading.byte_length,inputs.verified.reads[&f.reading],started.elapsed().as_secs_f64(),output.sha256);
+}
