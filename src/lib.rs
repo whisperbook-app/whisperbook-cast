@@ -1,5 +1,7 @@
 //! Standalone EN/FR cast proposals with explicit rules and pinned offline neural attribution.
 mod ffi;
+mod inputs;
+use inputs::InputSession;
 mod neural;
 pub use neural::{
     model_ref as neural_model_ref, unload_model as unload_neural_model, NeuralEngine,
@@ -441,19 +443,21 @@ fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, Error> {
     serde_json::from_value(v).map_err(|e| Error::new("invalid_request", e.to_string()))
 }
 fn read<T: serde::de::DeserializeOwned>(
-    ctx: &ExecutionContext,
+    inputs: &mut InputSession<'_>,
     r: &ArtifactRef,
     schema: &str,
 ) -> Result<T, Error> {
-    if r.schema_id != schema || r.media_type != "application/json" {
-        return Err(Error::new(
-            "invalid_artifact_ref",
-            format!("expected {schema} application/json"),
-        ));
-    }
-    decode(ctx.read_json(r)?)
+    inputs.read(r, schema)
 }
 fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>), Error> {
+    let mut inputs = InputSession::new(ctx);
+    run_with_inputs(req, ctx, &mut inputs)
+}
+fn run_with_inputs(
+    req: &Request,
+    ctx: &ExecutionContext,
+    inputs: &mut InputSession<'_>,
+) -> Result<(ArtifactRef, Vec<Value>), Error> {
     ctx.check()?;
     if req.operation_version != 1 {
         return Err(Error::new("unsupported", "unsupported operation version"));
@@ -515,9 +519,8 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
     let output = match req.operation_id.as_str() {
         "cast.segment" => {
             let p: SegmentPayload = decode(req.payload.clone())?;
-            validate_aux(ctx, &p.context, p.constraints.as_ref())?;
-            let book: ReadingBook = read(ctx, &p.reading_book, "whisperbook.reading_book")?;
-            rules::validate_book(&book)?;
+            validate_aux(inputs, &p.context, p.constraints.as_ref())?;
+            let book = inputs.reading(&p.reading_book)?;
             let spans = rules::segment(&book, &p.chapter_id)?;
             ctx.write_json(
                 "whisperbook.segmentation",
@@ -532,11 +535,9 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
         }
         "cast.mentions" => {
             let p: MentionsPayload = decode(req.payload.clone())?;
-            validate_aux(ctx, &p.context, p.constraints.as_ref())?;
-            let book: ReadingBook = read(ctx, &p.reading_book, "whisperbook.reading_book")?;
-            rules::validate_book(&book)?;
-            let seg: Segmentation = read(ctx, &p.segmentation, "whisperbook.segmentation")?;
-            rules::validate_segmentation(&book, &seg, &p.reading_book)?;
+            validate_aux(inputs, &p.context, p.constraints.as_ref())?;
+            let book = inputs.reading(&p.reading_book)?;
+            let seg = inputs.segmentation(&p.segmentation, &p.reading_book)?;
             let mentions = rules::mentions(&book, &seg)?;
             ctx.write_json(
                 "whisperbook.mentions",
@@ -545,20 +546,20 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                     schema_version: 1,
                     reading_book: p.reading_book,
                     segmentation: p.segmentation,
-                    chapter_id: seg.chapter_id,
+                    chapter_id: seg.chapter_id.clone(),
                     mentions,
                 },
             )
         }
         "cast.reconcile" => {
             let p: ReconcilePayload = decode(req.payload.clone())?;
-            validate_aux(ctx, &p.context, p.corrections.as_ref())?;
+            validate_aux(inputs, &p.context, p.corrections.as_ref())?;
             if let Some(r) = &p.accepted_cast {
-                let _: Value = read(ctx, r, "whisperbook.cast_snapshot")?;
+                let _: Value = read(inputs, r, "whisperbook.cast_snapshot")?;
             }
             let mut sets = vec![];
             for r in &p.mention_sets {
-                let m: Mentions = validated_mentions(ctx, r)?;
+                let m = validated_mentions(inputs, r)?;
                 if let Some(scope) = &p.scope {
                     if !scope.chapter_ids.contains(&m.chapter_id) {
                         return Err(Error::new(
@@ -567,7 +568,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                         ));
                     }
                 }
-                sets.push((r.clone(), m));
+                sets.push((r.clone(), (*m).clone()));
             }
             let mut candidates = rules::reconcile(sets)?;
             candidates.base_cast = p.accepted_cast;
@@ -576,16 +577,14 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
         "cast.attribute" => {
             let p: AttributePayload = decode(req.payload.clone())?;
             if let Some(r) = &p.accepted_cast {
-                let _: Value = read(ctx, r, "whisperbook.cast_snapshot")?;
+                let _: Value = read(inputs, r, "whisperbook.cast_snapshot")?;
             }
-            validate_aux(ctx, &p.context, p.constraints.as_ref())?;
-            let book: ReadingBook = read(ctx, &p.reading_book, "whisperbook.reading_book")?;
-            rules::validate_book(&book)?;
-            let seg: Segmentation = read(ctx, &p.segmentation, "whisperbook.segmentation")?;
-            rules::validate_segmentation(&book, &seg, &p.reading_book)?;
+            validate_aux(inputs, &p.context, p.constraints.as_ref())?;
+            let book = inputs.reading(&p.reading_book)?;
+            let seg = inputs.segmentation(&p.segmentation, &p.reading_book)?;
             let candidates: Candidates =
-                read(ctx, &p.cast_candidates, "whisperbook.cast_candidates")?;
-            validate_candidates(ctx, &candidates)?;
+                read(inputs, &p.cast_candidates, "whisperbook.cast_candidates")?;
+            validate_candidates(inputs, &candidates)?;
             if let (Some(base), Some(accepted)) = (&candidates.base_cast, &p.accepted_cast) {
                 if base != accepted {
                     return Err(Error::new(
@@ -595,9 +594,9 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                 }
             }
             if let Some(r) = &p.prior_attribution {
-                let _: Value = read(ctx, r, "whisperbook.attribution")?;
+                let _: Value = read(inputs, r, "whisperbook.attribution")?;
             }
-            let scoped = chapter_candidates(ctx, &candidates, &p.reading_book, &seg.chapter_id)?;
+            let scoped = chapter_candidates(inputs, &candidates, &p.reading_book, &seg.chapter_id)?;
             let mut decisions = if neural {
                 let proposal = neural::attribute(ctx, &book, &seg, &scoped)?;
                 observations = proposal.observations;
@@ -614,7 +613,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
             };
             if let Some(r) = &p.constraints {
                 preserve_corrections(
-                    ctx,
+                    inputs,
                     r,
                     p.accepted_cast.as_ref(),
                     &p.cast_candidates,
@@ -642,11 +641,11 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
         "cast.describe" => {
             let p: DescribePayload = decode(req.payload.clone())?;
             if let Some(r) = &p.accepted_cast {
-                let _: Value = read(ctx, r, "whisperbook.cast_snapshot")?;
+                let _: Value = read(inputs, r, "whisperbook.cast_snapshot")?;
             }
-            validate_aux(ctx, &p.context, p.constraints.as_ref())?;
-            let cast: Candidates = read(ctx, &p.cast_candidates, "whisperbook.cast_candidates")?;
-            validate_candidates(ctx, &cast)?;
+            validate_aux(inputs, &p.context, p.constraints.as_ref())?;
+            let cast: Candidates = read(inputs, &p.cast_candidates, "whisperbook.cast_candidates")?;
+            validate_candidates(inputs, &cast)?;
             let candidate = cast
                 .candidates
                 .iter()
@@ -654,7 +653,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                 .ok_or_else(|| Error::new("invalid_request", "candidate_id not found"))?;
             let mut evidence = vec![];
             for e in &candidate.evidence {
-                let set: Mentions = read(ctx, &e.mentions, "whisperbook.mentions")?;
+                let set: Mentions = read(inputs, &e.mentions, "whisperbook.mentions")?;
                 let m = set
                     .mentions
                     .iter()
@@ -677,15 +676,15 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
 }
 
 fn validate_aux(
-    ctx: &ExecutionContext,
+    inputs: &mut InputSession<'_>,
     context: &[ArtifactRef],
     constraints: Option<&ArtifactRef>,
 ) -> Result<(), Error> {
     for r in context {
-        ctx.read_json(r)?;
+        inputs.verified.json(r)?;
     }
     if let Some(r) = constraints {
-        let value: Value = read(ctx, r, "whisperbook.corrections")?;
+        let value: Value = read(inputs, r, "whisperbook.corrections")?;
         let entries = value
             .get("corrections")
             .and_then(Value::as_array)
@@ -703,7 +702,7 @@ fn validate_aux(
     Ok(())
 }
 fn preserve_corrections(
-    ctx: &ExecutionContext,
+    inputs: &mut InputSession<'_>,
     r: &ArtifactRef,
     accepted_cast: Option<&ArtifactRef>,
     candidates_ref: &ArtifactRef,
@@ -711,12 +710,12 @@ fn preserve_corrections(
     seg: &Segmentation,
     decisions: &mut [Value],
 ) -> Result<(), Error> {
-    let corrections: Value = read(ctx, r, "whisperbook.corrections")?;
+    let corrections: Value = read(inputs, r, "whisperbook.corrections")?;
     let accepted = match accepted_cast {
-        Some(r) => Some(read::<Value>(ctx, r, "whisperbook.cast_snapshot")?),
+        Some(r) => Some(read::<Value>(inputs, r, "whisperbook.cast_snapshot")?),
         None => None,
     };
-    let cast: Candidates = read(ctx, candidates_ref, "whisperbook.cast_candidates")?;
+    let cast: Candidates = read(inputs, candidates_ref, "whisperbook.cast_candidates")?;
     if let (Some(base), Some(snapshot)) = (&cast.base_cast, accepted_cast) {
         if base != snapshot {
             return Err(Error::new(
@@ -725,7 +724,7 @@ fn preserve_corrections(
             ));
         }
     }
-    let raw: Value = read(ctx, &book.raw_book, "whisperbook.raw_book")?;
+    let raw: Value = read(inputs, &book.raw_book, "whisperbook.raw_book")?;
     let source = raw.get("source_snapshot");
     let entries = corrections
         .get("corrections")
@@ -812,26 +811,23 @@ fn preserve_corrections(
     Ok(())
 }
 
-fn validated_mentions(ctx: &ExecutionContext, r: &ArtifactRef) -> Result<Mentions, Error> {
-    let mentions: Mentions = read(ctx, r, "whisperbook.mentions")?;
-    let book: ReadingBook = read(ctx, &mentions.reading_book, "whisperbook.reading_book")?;
-    let seg: Segmentation = read(ctx, &mentions.segmentation, "whisperbook.segmentation")?;
-    rules::validate_book(&book)?;
-    rules::validate_segmentation(&book, &seg, &mentions.reading_book)?;
-    rules::validate_mentions(&book, &seg, &mentions)?;
-    Ok(mentions)
+fn validated_mentions(
+    inputs: &mut InputSession<'_>,
+    r: &ArtifactRef,
+) -> Result<std::sync::Arc<Mentions>, Error> {
+    inputs.mentions(r)
 }
 // Only explicit mention evidence scopes a name cluster to a chapter. Identical
 // labels in another chapter are not proof of the same character.
 fn chapter_candidates(
-    ctx: &ExecutionContext,
+    inputs: &mut InputSession<'_>,
     cast: &Candidates,
     reading: &ArtifactRef,
     chapter: &str,
 ) -> Result<Candidates, Error> {
     let mut scoped_sets = std::collections::HashSet::new();
     for reference in &cast.mention_sets {
-        let mentions: Mentions = read(ctx, reference, "whisperbook.mentions")?;
+        let mentions = inputs.mentions(reference)?;
         if mentions.reading_book == *reading && mentions.chapter_id == chapter {
             scoped_sets.insert(reference.clone());
         }
@@ -845,10 +841,10 @@ fn chapter_candidates(
     });
     Ok(result)
 }
-fn validate_candidates(ctx: &ExecutionContext, cast: &Candidates) -> Result<(), Error> {
+fn validate_candidates(inputs: &mut InputSession<'_>, cast: &Candidates) -> Result<(), Error> {
     let mut sets = std::collections::HashMap::new();
     for r in &cast.mention_sets {
-        sets.insert(r.clone(), validated_mentions(ctx, r)?);
+        sets.insert(r.clone(), validated_mentions(inputs, r)?);
     }
     let mut ids = std::collections::HashSet::new();
     for c in &cast.candidates {
@@ -968,8 +964,9 @@ mod correction_tests {
             ],
         )
         .unwrap();
+        let mut inputs = InputSession::new(&ctx);
         preserve_corrections(
-            &ctx,
+            &mut inputs,
             &corrections,
             Some(&accepted),
             &candidates,
@@ -1005,3 +1002,6 @@ mod wire_error_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod input_tests;

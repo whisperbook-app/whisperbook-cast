@@ -1,6 +1,55 @@
 use crate::*;
 use regex::Regex;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Invocation-local indexes refer to positions, never copies or mutable book
+/// state. They are built only for a validated ReadingBook in the wire path.
+pub(crate) struct BookIndex {
+    blocks: HashMap<String, usize>,
+    chapters: HashMap<String, HashSet<String>>,
+}
+impl BookIndex {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        fn table_bytes<T>(capacity: usize) -> usize {
+            if capacity == 0 {
+                return 0;
+            }
+            // Hash tables allocate a power-of-two bucket count, with extra
+            // control bytes. Capacity excludes the reserved empty buckets.
+            (capacity + 1).next_power_of_two() * (std::mem::size_of::<T>() + 1) + 32
+        }
+        table_bytes::<(String, usize)>(self.blocks.capacity())
+            + self.blocks.keys().map(String::capacity).sum::<usize>()
+            + table_bytes::<(String, HashSet<String>)>(self.chapters.capacity())
+            + self
+                .chapters
+                .iter()
+                .map(|(id, blocks)| {
+                    id.capacity()
+                        + table_bytes::<String>(blocks.capacity())
+                        + blocks.iter().map(String::capacity).sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+    pub(crate) fn new(book: &ReadingBook) -> Self {
+        Self {
+            blocks: book
+                .blocks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b.block_id.clone(), i))
+                .collect(),
+            chapters: book
+                .chapters
+                .iter()
+                .map(|c| (c.chapter_id.clone(), c.block_ids.iter().cloned().collect()))
+                .collect(),
+        }
+    }
+    fn block<'a>(&self, book: &'a ReadingBook, id: &str) -> Option<&'a Block> {
+        self.blocks.get(id).map(|&i| &book.blocks[i])
+    }
+}
 
 pub(crate) fn cast_source_block(block: &Block) -> bool {
     !matches!(block.role.as_str(), "heading" | "note" | "furniture")
@@ -39,26 +88,31 @@ pub(crate) fn validate_segmentation(
     seg: &Segmentation,
     r: &ArtifactRef,
 ) -> Result<(), Error> {
+    validate_segmentation_indexed(book, &BookIndex::new(book), seg, r)
+}
+pub(crate) fn validate_segmentation_indexed(
+    book: &ReadingBook,
+    index: &BookIndex,
+    seg: &Segmentation,
+    r: &ArtifactRef,
+) -> Result<(), Error> {
     if &seg.reading_book != r {
         return Err(Error::new(
             "incompatible_inputs",
             "segmentation belongs to another reading book",
         ));
     }
-    let chapter = book
+    let chapter = index
         .chapters
-        .iter()
-        .find(|c| c.chapter_id == seg.chapter_id)
+        .get(&seg.chapter_id)
         .ok_or_else(|| Error::new("invalid_artifact", "chapter not found"))?;
     let mut ids = HashSet::new();
     let mut ends = BTreeMap::new();
     for s in &seg.spans {
-        let b = book
-            .blocks
-            .iter()
-            .find(|b| b.block_id == s.block_id)
+        let b = index
+            .block(book, &s.block_id)
             .ok_or_else(|| Error::new("invalid_artifact", "span block missing"))?;
-        if !chapter.block_ids.contains(&s.block_id)
+        if !chapter.contains(&s.block_id)
             || !ids.insert(&s.span_id)
             || !matches!(s.kind.as_str(), "narration" | "dialogue")
             || !valid_range(&b.text, &s.range)
@@ -75,6 +129,7 @@ pub(crate) fn validate_segmentation(
 }
 pub(crate) fn validate_mentions(
     book: &ReadingBook,
+    index: &BookIndex,
     seg: &Segmentation,
     m: &Mentions,
 ) -> Result<(), Error> {
@@ -85,20 +140,23 @@ pub(crate) fn validate_mentions(
         ));
     }
     let mut ids = HashSet::new();
+    let mut spans: HashMap<&str, Vec<&Range>> = HashMap::new();
+    for span in &seg.spans {
+        spans.entry(&span.block_id).or_default().push(&span.range);
+    }
     for mention in &m.mentions {
-        let b = book
-            .blocks
-            .iter()
-            .find(|b| b.block_id == mention.block_id)
+        let b = index
+            .block(book, &mention.block_id)
             .ok_or_else(|| Error::new("invalid_artifact", "mention block missing"))?;
         if !ids.insert(&mention.mention_id)
             || !matches!(mention.kind.as_str(), "name" | "pronoun" | "description")
             || !valid_range(&b.text, &mention.range)
             || b.text[mention.range.start..mention.range.end] != mention.text
-            || !seg.spans.iter().any(|s| {
-                s.block_id == mention.block_id
-                    && s.range.start <= mention.range.start
-                    && s.range.end >= mention.range.end
+            || !spans.get(mention.block_id.as_str()).is_some_and(|ranges| {
+                // Segmentation was already checked for ordered, nonoverlapping
+                // ranges in each block before mention validation.
+                let position = ranges.partition_point(|r| r.start <= mention.range.start);
+                position > 0 && ranges[position - 1].end >= mention.range.end
             })
         {
             return Err(Error::new(

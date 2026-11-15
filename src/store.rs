@@ -2,7 +2,7 @@ use crate::{ArtifactRef, Error};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -13,6 +13,121 @@ use std::{
 };
 
 static TEMP: AtomicU64 = AtomicU64::new(0);
+
+/// One invocation's immutable verified inputs. This is deliberately separate
+/// from ExecutionContext: public reads and later invocations always reverify.
+pub(crate) struct VerifiedInputs<'a> {
+    context: &'a ExecutionContext,
+    completed: HashSet<ArtifactRef>,
+    parsed: HashMap<ArtifactRef, Arc<Value>>,
+    order: VecDeque<ArtifactRef>,
+    cached_bytes: u64,
+    cache_limit: u64,
+    #[cfg(test)]
+    pub(crate) reads: HashMap<ArtifactRef, usize>,
+}
+
+impl<'a> VerifiedInputs<'a> {
+    pub(crate) fn new(context: &'a ExecutionContext) -> Self {
+        Self {
+            context,
+            completed: HashSet::new(),
+            parsed: HashMap::new(),
+            order: VecDeque::new(),
+            cached_bytes: 0,
+            // Serialized input bytes; eviction is a performance fallback, not
+            // an additional aggregate input limit.
+            cache_limit: 32 * 1024 * 1024,
+            #[cfg(test)]
+            reads: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn json(&mut self, r: &ArtifactRef) -> Result<Arc<Value>, Error> {
+        self.json_recursive(r, &mut HashSet::new())
+    }
+    fn json_recursive(
+        &mut self,
+        r: &ArtifactRef,
+        visiting: &mut HashSet<ArtifactRef>,
+    ) -> Result<Arc<Value>, Error> {
+        self.context.authorize(r)?;
+        if let Some(value) = self.parsed.get(r) {
+            return Ok(value.clone());
+        }
+        let bytes = self.context.read(r)?;
+        #[cfg(test)]
+        {
+            *self.reads.entry(r.clone()).or_default() += 1;
+        }
+        let value = if r.media_type == "application/json" {
+            let value: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| Error::new("invalid_artifact", e.to_string()))?;
+            if value.get("schema_id").and_then(Value::as_str) != Some(&r.schema_id)
+                || value.get("schema_version").and_then(Value::as_u64)
+                    != Some(r.schema_version as u64)
+            {
+                return Err(Error::new(
+                    "invalid_artifact",
+                    "artifact envelope differs from reference",
+                ));
+            }
+            if serde_jcs::to_vec(&value)
+                .map_err(|e| Error::new("invalid_artifact", e.to_string()))?
+                != bytes
+            {
+                return Err(Error::new(
+                    "invalid_artifact",
+                    "JSON artifact is not RFC 8785 canonical JSON",
+                ));
+            }
+            value
+        } else {
+            Value::Null
+        };
+        if !self.completed.contains(r) {
+            if !visiting.insert(r.clone()) {
+                return Err(Error::new(
+                    "invalid_artifact",
+                    "cyclic artifact dependencies",
+                ));
+            }
+            let mut refs = vec![];
+            nested_refs(&value, &mut refs)?;
+            for dep in refs {
+                self.context.authorize(&dep)?;
+                if !self.completed.contains(&dep) {
+                    self.json_recursive(&dep, visiting)?;
+                }
+            }
+            visiting.remove(r);
+        }
+        self.context.check()?;
+        self.completed.insert(r.clone());
+        let value = Arc::new(value);
+        if r.byte_length <= self.cache_limit {
+            while self.cached_bytes + r.byte_length > self.cache_limit {
+                let oldest = self.order.pop_front().expect("cached bytes have an entry");
+                if self.parsed.remove(&oldest).is_some() {
+                    self.cached_bytes -= oldest.byte_length;
+                }
+            }
+            self.cached_bytes += r.byte_length;
+            self.order.push_back(r.clone());
+            self.parsed.insert(r.clone(), value.clone());
+        }
+        Ok(value)
+    }
+
+    /// Typed readings retain their own immutable data; release the large JSON
+    /// tree once decoded instead of retaining two representations of the book.
+    pub(crate) fn forget_parsed(&mut self, r: &ArtifactRef) {
+        if self.parsed.remove(r).is_some() {
+            self.cached_bytes -= r.byte_length;
+            self.order.retain(|key| key != r);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ExecutionContext {
@@ -96,17 +211,7 @@ impl ExecutionContext {
         Ok(v)
     }
     pub fn read(&self, r: &ArtifactRef) -> Result<Vec<u8>, Error> {
-        self.check()?;
-        validate_ref(r)?;
-        if !self.grants.contains(r) {
-            return Err(Error::new(
-                "artifact_access_denied",
-                "artifact is not explicitly granted",
-            ));
-        }
-        if r.byte_length > self.max_artifact_bytes {
-            return Err(Error::new("limit_exceeded", "artifact exceeds byte limit"));
-        }
+        self.authorize(r)?;
         let path = self.root.join("objects").join(&r.sha256);
         let md = fs::symlink_metadata(&path).map_err(Error::io)?;
         if !md.is_file() || md.file_type().is_symlink() {
@@ -124,6 +229,20 @@ impl ExecutionContext {
         let bytes = fs::read(path).map_err(Error::io)?;
         verify(r, &bytes)?;
         Ok(bytes)
+    }
+    pub(crate) fn authorize(&self, r: &ArtifactRef) -> Result<(), Error> {
+        self.check()?;
+        validate_ref(r)?;
+        if !self.grants.contains(r) {
+            return Err(Error::new(
+                "artifact_access_denied",
+                "artifact is not explicitly granted",
+            ));
+        }
+        if r.byte_length > self.max_artifact_bytes {
+            return Err(Error::new("limit_exceeded", "artifact exceeds byte limit"));
+        }
+        Ok(())
     }
     /// Verifies a large pinned model without buffering it or lifting JSON limits.
     pub(crate) fn verified_model_path(&self, r: &ArtifactRef) -> Result<PathBuf, Error> {
@@ -322,4 +441,160 @@ fn install_no_clobber(source: &Path, destination: &Path) -> std::io::Result<()> 
 #[cfg(not(target_os = "android"))]
 fn install_no_clobber(source: &Path, destination: &Path) -> std::io::Result<()> {
     fs::hard_link(source, destination)
+}
+
+#[cfg(test)]
+mod verified_input_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn put(ctx: &ExecutionContext, name: &str, extra: Value) -> ArtifactRef {
+        let mut value = json!({"schema_id":name,"schema_version":1});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        ctx.write_json(name, &value).unwrap()
+    }
+
+    #[test]
+    fn verified_cache_checks_full_refs_grants_cancellation_and_new_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ExecutionContext::new(dir.path(), vec![]).unwrap();
+        let child = put(&writer, "whisperbook.source_snapshot", json!({}));
+        let parent = put(
+            &writer,
+            "whisperbook.raw_book",
+            json!({"source_snapshot":child}),
+        );
+        let mut alias = child.clone();
+        alias.schema_id = "whisperbook.raw_book".into();
+        let mut wrong_length = child.clone();
+        wrong_length.byte_length += 1;
+        let ctx = ExecutionContext::new(
+            dir.path(),
+            vec![
+                child.clone(),
+                parent.clone(),
+                alias.clone(),
+                wrong_length.clone(),
+            ],
+        )
+        .unwrap();
+        let mut inputs = VerifiedInputs::new(&ctx);
+        let first = inputs.json(&parent).unwrap();
+        assert!(Arc::ptr_eq(&first, &inputs.json(&parent).unwrap()));
+        assert_eq!(inputs.reads[&child], 1);
+        assert_eq!(inputs.json(&alias).unwrap_err().code, "invalid_artifact");
+        assert_eq!(
+            inputs.json(&wrong_length).unwrap_err().code,
+            "artifact_integrity"
+        );
+        let mut ungranted = child.clone();
+        ungranted.media_type = "application/octet-stream".into();
+        assert_eq!(
+            inputs.json(&ungranted).unwrap_err().code,
+            "artifact_access_denied"
+        );
+        ctx.cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(inputs.json(&parent).unwrap_err().code, "cancelled");
+        ctx.cancelled.store(false, Ordering::Relaxed);
+        fs::write(dir.path().join("objects").join(&child.sha256), b"corrupt").unwrap();
+        // Already verified immutable data is a snapshot only within this session.
+        assert!(inputs.json(&parent).is_ok());
+        assert_eq!(
+            VerifiedInputs::new(&ctx).json(&parent).unwrap_err().code,
+            "artifact_integrity"
+        );
+        // Public reads never inherit invocation cache receipts.
+        assert_eq!(
+            ctx.read_json(&parent).unwrap_err().code,
+            "artifact_integrity"
+        );
+    }
+
+    #[test]
+    fn incomplete_transitive_verification_is_never_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ExecutionContext::new(dir.path(), vec![]).unwrap();
+        let child = put(&writer, "whisperbook.source_snapshot", json!({}));
+        let parent = put(
+            &writer,
+            "whisperbook.raw_book",
+            json!({"source_snapshot":child}),
+        );
+        let ctx = ExecutionContext::new(dir.path(), vec![parent.clone()]).unwrap();
+        let mut inputs = VerifiedInputs::new(&ctx);
+        for _ in 0..2 {
+            assert_eq!(
+                inputs.json(&parent).unwrap_err().code,
+                "artifact_access_denied"
+            );
+            assert!(!inputs.completed.contains(&parent));
+            assert!(!inputs.parsed.contains_key(&parent));
+        }
+    }
+
+    #[test]
+    fn valid_digest_does_not_excuse_noncanonical_json_and_corruption_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = br#"{ "schema_id":"whisperbook.source_snapshot", "schema_version":1 }"#;
+        let r = ArtifactRef {
+            schema_id: "whisperbook.source_snapshot".into(),
+            schema_version: 1,
+            sha256: digest(bytes),
+            media_type: "application/json".into(),
+            byte_length: bytes.len() as u64,
+        };
+        let ctx = ExecutionContext::new(dir.path(), vec![r.clone()]).unwrap();
+        fs::write(dir.path().join("objects").join(&r.sha256), bytes).unwrap();
+        assert_eq!(
+            VerifiedInputs::new(&ctx).json(&r).unwrap_err().code,
+            "invalid_artifact"
+        );
+        let mut corrupt = bytes.to_vec();
+        corrupt[3] = b'X';
+        fs::write(dir.path().join("objects").join(&r.sha256), corrupt).unwrap();
+        assert_eq!(
+            VerifiedInputs::new(&ctx).json(&r).unwrap_err().code,
+            "artifact_integrity"
+        );
+    }
+
+    #[test]
+    fn cache_eviction_and_oversized_fallback_preserve_valid_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ExecutionContext::new(dir.path(), vec![]).unwrap();
+        let a = put(&writer, "whisperbook.source_snapshot", json!({"label":"a"}));
+        let b = put(&writer, "whisperbook.source_snapshot", json!({"label":"b"}));
+        let ctx = ExecutionContext::new(dir.path(), vec![a.clone(), b.clone()]).unwrap();
+        let mut inputs = VerifiedInputs::new(&ctx);
+        inputs.cache_limit = a.byte_length;
+        let expected = inputs.json(&a).unwrap();
+        inputs.json(&b).unwrap();
+        assert!(!inputs.parsed.contains_key(&a));
+        assert_eq!(inputs.json(&a).unwrap(), expected);
+        assert_eq!(inputs.reads[&a], 2);
+        inputs.cache_limit = 0;
+        inputs.forget_parsed(&a);
+        assert_eq!(inputs.json(&a).unwrap(), expected);
+        assert!(!inputs.parsed.contains_key(&a));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unverified_symlink_input_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ExecutionContext::new(dir.path(), vec![]).unwrap();
+        let r = put(&writer, "whisperbook.source_snapshot", json!({}));
+        let object = dir.path().join("objects").join(&r.sha256);
+        let moved = dir.path().join("moved");
+        fs::rename(&object, &moved).unwrap();
+        std::os::unix::fs::symlink(moved, object).unwrap();
+        let ctx = ExecutionContext::new(dir.path(), vec![r.clone()]).unwrap();
+        assert_eq!(
+            VerifiedInputs::new(&ctx).json(&r).unwrap_err().code,
+            "invalid_store"
+        );
+    }
 }
