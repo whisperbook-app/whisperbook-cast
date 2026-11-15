@@ -847,7 +847,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
         Parsed::Segment(p, slice) => {
             validate_aux(ctx, &p.context, p.constraints.as_ref(), slice)?;
             let book = load_text(ctx, &p.reading_book, slice, &p.context)?;
-            let spans = rules::segment(&book, &p.chapter_id)?;
+            let spans = rules::segment_in(&book, &p.chapter_id, mode(slice))?;
             if slice {
                 ctx.write_json(
                     "whisperbook.segmentation",
@@ -877,7 +877,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
             let book = load_text(ctx, &p.reading_book, slice, &p.context)?;
             let seg = read_segmentation(ctx, &p.segmentation, slice)?;
             rules::validate_segmentation(&book, &seg, &p.reading_book)?;
-            let mentions = rules::mentions(&book, &seg)?;
+            let mentions = rules::mentions_in(&book, &seg, mode(slice))?;
             if slice {
                 ctx.write_json(
                     "whisperbook.mentions",
@@ -985,7 +985,7 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
                     })
                     .collect::<Result<Vec<_>, _>>()?
             } else {
-                rules::attribute(&book, &seg, &scoped)?
+                rules::attribute_in(&book, &seg, &scoped, mode(slice))?
             };
             if let Some(r) = &p.constraints {
                 if slice {
@@ -1078,6 +1078,14 @@ fn run(req: &Request, ctx: &ExecutionContext) -> Result<(ArtifactRef, Vec<Value>
     output.map(|artifact| (artifact, observations))
 }
 
+/// The rule mode of an analysis request: chapter-slice requests use the slice name rules.
+fn mode(slice: bool) -> rules::Mode {
+    if slice {
+        rules::Mode::Slice
+    } else {
+        rules::Mode::Book
+    }
+}
 /// Splits an analysis request into whole-book or chapter-slice mode. Exactly one of
 /// `reading_book` and `chapter_slice` is named, and a chapter slice must be accompanied
 /// by the required feature (the request schema's rule). In slice mode the slice

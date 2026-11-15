@@ -611,7 +611,9 @@ fn contract_example_requests_run_and_outputs_match_the_v2_shapes() {
     let produced = store.read(&mentions);
     assert_v2_shape("mentions", &produced, &slice);
     assert_eq!(produced["segmentation"], json!(granted[1]));
-    // Every mention of the example (ids aside) is one this reader finds in the same place.
+    // Every mention of the example (ids aside) is one this reader finds in the same place,
+    // except "Mathilde": her only occurrence in the slice opens a sentence ("Mathilde ne
+    // répondit pas."), and the slice name rule does not take such a word for a name.
     let shape = |m: &Value| json!([m["block_id"], m["range"], m["text"], m["kind"]]);
     let found: Vec<Value> = produced["mentions"]
         .as_array()
@@ -619,8 +621,14 @@ fn contract_example_requests_run_and_outputs_match_the_v2_shapes() {
         .iter()
         .map(shape)
         .collect();
-    for m in fixture("mentions")["mentions"].as_array().unwrap() {
-        assert!(found.contains(&shape(m)), "{m}");
+    let example: Vec<Value> = fixture("mentions")["mentions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(shape)
+        .collect();
+    for m in &example {
+        assert_eq!(found.contains(m), m[2] != "Mathilde", "{m}");
     }
 }
 
@@ -899,7 +907,9 @@ fn slice_results_apply_to_the_book_directly() {
         let (_, s) = analysed(&book, chapter);
         // Same spans (ids, block ids, byte ranges) as the whole-book run.
         assert_eq!(w[0].1["spans"], s.segmentation.1["spans"]);
-        // Same mentions apart from the ids, which are bound to different digests.
+        // The slice mentions are whole-book mentions at the same place (ids aside, which
+        // are bound to different digests). The slice name rule leaves out a word whose only
+        // occurrences in the chapter open a sentence: "Marc", "Héloïse" and "À" in ch2.
         let strip = |v: &Value| -> Vec<Value> {
             v["mentions"]
                 .as_array()
@@ -908,17 +918,20 @@ fn slice_results_apply_to_the_book_directly() {
                 .map(|m| json!([m["block_id"], m["range"], m["text"], m["kind"]]))
                 .collect()
         };
-        assert_eq!(strip(&w[1].1), strip(&s.mentions.1));
-        let labels = |v: &Value| -> Vec<Value> {
-            v["candidates"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|c| c["labels"].clone())
-                .collect()
+        let (from_book, from_slice) = (strip(&w[1].1), strip(&s.mentions.1));
+        let left_out: Vec<&Value> = from_book
+            .iter()
+            .filter(|m| !from_slice.contains(m))
+            .map(|m| &m[2])
+            .collect();
+        assert!(from_slice.iter().all(|m| from_book.contains(m)));
+        let expected: &[&str] = if chapter == "ch2" {
+            &["Marc", "Héloïse", "À"]
+        } else {
+            &[]
         };
-        assert_eq!(labels(&w[2].1), labels(&s.candidates.1));
-        // Same decisions, with candidates compared by label.
+        assert_eq!(left_out, expected);
+        // Same decisions where the slice names a speaker, with candidates compared by label.
         let name = |cast: &Value, d: &Value| -> Value {
             let id = &d["candidate_id"];
             cast["candidates"]
@@ -944,10 +957,16 @@ fn slice_results_apply_to_the_book_directly() {
                 })
                 .collect()
         };
-        assert_eq!(
+        let (book_view, slice_view) = (
             view(&w[2].1, &w[3].1),
-            view(&s.candidates.1, &s.attribution.1)
+            view(&s.candidates.1, &s.attribution.1),
         );
+        assert_eq!(book_view.len(), slice_view.len());
+        for (b, s) in book_view.iter().zip(&slice_view) {
+            if s[1] == "candidate" {
+                assert_eq!(b, s);
+            }
+        }
         // Every referenced block exists in the book at that byte range.
         let reading_value = whole.read(&reading);
         for span in s.segmentation.1["spans"].as_array().unwrap() {
@@ -1016,12 +1035,12 @@ fn the_same_name_in_two_chapters_is_one_candidate_in_slice_mode() {
         .chapter(
             "mother",
             "Mother",
-            &[("m", "Catherine said, \"i am the mother.\"", "narration")],
+            &[("m", "\"i am the mother,\" said Catherine.", "narration")],
         )
         .chapter(
             "daughter",
             "Daughter",
-            &[("d", "Catherine said, \"i am the daughter.\"", "narration")],
+            &[("d", "\"i am the daughter,\" said Catherine.", "narration")],
         );
     let mut store = Store::new();
     let mut sets = vec![];
@@ -1079,19 +1098,27 @@ fn three_chapters() -> Book {
             "One",
             &[(
                 "b1",
-                "Marie said, \"good morning.\" Paul listened.",
+                "\"good morning,\" said Marie. Then Paul listened.",
                 "narration",
             )],
         )
         .chapter(
             "c2",
             "Two",
-            &[("b2", "Marie said, \"not again.\" Anna waited.", "narration")],
+            &[(
+                "b2",
+                "\"not again,\" said Marie. Then Anna waited.",
+                "narration",
+            )],
         )
         .chapter(
             "c3",
             "Three",
-            &[("b3", "Anna said, \"at last.\" Marie smiled.", "narration")],
+            &[(
+                "b3",
+                "\"at last,\" said Anna. Then Marie smiled.",
+                "narration",
+            )],
         )
 }
 
@@ -1260,12 +1287,20 @@ fn a_description_only_speaker_in_two_chapters_stays_two_candidates() {
         .chapter(
             "a",
             "A",
-            &[("a1", "La jeune fille entra. Marie sourit.", "narration")],
+            &[(
+                "a1",
+                "La jeune fille entra. Puis Marie sourit.",
+                "narration",
+            )],
         )
         .chapter(
             "b",
             "B",
-            &[("b1", "La jeune fille revint. Marie partit.", "narration")],
+            &[(
+                "b1",
+                "La jeune fille revint. Puis Marie partit.",
+                "narration",
+            )],
         );
     let mut store = Store::new();
     let mut sets = vec![];
@@ -1340,17 +1375,18 @@ fn a_description_only_speaker_in_two_chapters_stays_two_candidates() {
     );
 }
 
-/// Names differing in case are one candidate and keep every spelling as a label; titles
-/// and partial names are NOT unified (exact normalized-name rule, as within a chapter).
+/// Names differing in case are one candidate and keep every spelling as a label. A plain
+/// masculine civil title is left out of the key ("Mr Bennet" = "Bennet"); every other title
+/// stays in it ("Miss Bennet" is someone else).
 #[test]
-fn slice_grouping_is_exactly_the_within_chapter_name_rule() {
+fn slice_grouping_follows_the_slice_name_key() {
     let book = Book::new("en")
         .chapter(
             "one",
             "One",
             &[(
                 "x1",
-                "Miss Bennet sat. Mr Bennet stood. Bennet left. Jane smiled.",
+                "Miss Bennet sat. Mr Bennet stood. Then Bennet left. Then Jane smiled.",
                 "narration",
             )],
         )
@@ -1359,7 +1395,7 @@ fn slice_grouping_is_exactly_the_within_chapter_name_rule() {
             "Two",
             &[(
                 "y1",
-                "Miss Bennet stood. MISS BENNET sat. Jane left.",
+                "Miss Bennet stood. MISS BENNET sat. Then Jane left.",
                 "narration",
             )],
         );
@@ -1373,52 +1409,58 @@ fn slice_grouping_is_exactly_the_within_chapter_name_rule() {
         .iter()
         .map(|c| c["labels"].clone())
         .collect();
+    assert_eq!(labels.len(), 3, "{labels:?}");
     assert!(
         labels.contains(&json!(["MISS BENNET", "Miss Bennet"])),
         "{labels:?}"
     );
-    assert!(labels.contains(&json!(["Mr Bennet"])));
-    assert!(labels.contains(&json!(["Bennet"])));
+    assert!(labels.contains(&json!(["Bennet", "Mr Bennet"])));
     assert!(labels.contains(&json!(["Jane"])));
-    assert_eq!(
-        candidate(&cast, "Miss Bennet")["evidence"]
+    let evidence = |label: &str| {
+        candidate(&cast, label)["evidence"]
             .as_array()
             .unwrap()
-            .len(),
-        3
-    );
-    assert_eq!(
-        candidate(&cast, "Jane")["evidence"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+            .len()
+    };
+    assert_eq!(evidence("Miss Bennet"), 3);
+    assert_eq!(evidence("Bennet"), 2);
+    assert_eq!(evidence("Jane"), 2);
 }
 
-/// A name that is only a title or a single letter ("M" left by "M. Dupont") stays in its
-/// chapter in slice mode; a full name that merely starts with a title groups across them.
+/// A title followed by a name is one mention and groups by its key across chapters: "M. de
+/// Villefort" is "Villefort", "Mr. Darcy" is "Darcy", while "Mrs. Bennet", "Mr. Bennet",
+/// "Miss Bennet", "Lady Catherine", "Catherine", "père Dantès" and "Dantès" are seven people.
+/// A title, an initial or a form of address alone ("Monsieur,", "Sire", "M") is no
+/// candidate at all, and "Et", "Eh" opening a sentence are no names.
 #[test]
-fn a_title_or_initial_alone_never_groups_across_chapters() {
+fn titled_names_group_by_their_key_and_a_title_alone_is_no_candidate() {
     let book = Book::new("fr")
         .chapter(
             "a",
             "A",
             &[(
                 "a1",
-                "M. Dupont entra. M. de Villefort parla. Lady Catherine sourit.",
+                "M. Dupont entra. Puis M. de Villefort parla à Lady Catherine. Et voilà. Eh bien, Monsieur, dit-il.",
                 "narration",
             )],
         )
         .chapter(
             "b",
             "B",
-            &[("b1", "M. Noirtier sortit. Villefort revint. Lady Catherine partit. Mr. Bennet vit Mrs. Bennet.", "narration")],
+            &[(
+                "b1",
+                "M. Noirtier sortit. Puis Villefort revint, et Catherine. Mr. Bennet vit Mrs. Bennet et Miss Bennet. Oui, Sire. Puis Mr. Darcy salua Darcy.",
+                "narration",
+            )],
         )
         .chapter(
             "c",
             "C",
-            &[("c1", "M. Morrel dit oui. Villefort sourit. Mrs. Bennet rit.", "narration")],
+            &[(
+                "c1",
+                "M. Morrel dit oui. Puis Villefort sourit, et le père Dantès, et Dantès. Mrs. Bennet rit. Puis Lady Catherine partit.",
+                "narration",
+            )],
         );
     let mut store = Store::new();
     let sets: Vec<_> = ["a", "b", "c"]
@@ -1427,49 +1469,99 @@ fn a_title_or_initial_alone_never_groups_across_chapters() {
         .collect();
     let given: Vec<&ArtifactRef> = sets.iter().collect();
     let (_, cast) = reconcile(&mut store, &given);
-    let by_label = |label: &str| -> Vec<&Value> {
-        cast["candidates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|c| c["labels"] == json!([label]))
-            .collect()
-    };
-    let m = by_label("M");
-    assert_eq!(m.len(), 3, "one `M` candidate per chapter");
-    for c in &m {
-        assert_eq!(
-            c["evidence"].as_array().unwrap().len(),
-            if c["evidence"][0]["mentions"]["sha256"] == sets[0].sha256 {
-                2
-            } else {
-                1
-            }
-        );
-        let one_set: std::collections::BTreeSet<_> = c["evidence"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| e["mentions"]["sha256"].as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(one_set.len(), 1);
-    }
-    let ids: std::collections::BTreeSet<_> = m
+    let mut groups: Vec<(Vec<String>, usize)> = cast["candidates"]
+        .as_array()
+        .unwrap()
         .iter()
-        .map(|c| c["candidate_id"].as_str().unwrap().to_string())
+        .map(|c| {
+            (
+                strings(&c["labels"]),
+                c["evidence"].as_array().unwrap().len(),
+            )
+        })
         .collect();
-    assert_eq!(ids.len(), 3);
-    assert_eq!(by_label("Mrs").len(), 2, "Mrs in chapters b and c");
-    assert_eq!(by_label("Mr").len(), 1);
-    let villefort = by_label("Villefort");
-    assert_eq!(villefort.len(), 1);
-    assert_eq!(villefort[0]["evidence"].as_array().unwrap().len(), 3);
-    let lady = by_label("Lady Catherine");
-    assert_eq!(lady.len(), 1);
-    assert_eq!(lady[0]["evidence"].as_array().unwrap().len(), 2);
-    // Request order changes nothing.
+    groups.sort();
+    let expected: Vec<(Vec<String>, usize)> = [
+        (vec!["Catherine"], 1),
+        (vec!["Dantès"], 1),
+        (vec!["Darcy", "Mr. Darcy"], 2),
+        (vec!["Lady Catherine"], 2),
+        (vec!["M. Dupont"], 1),
+        (vec!["M. Morrel"], 1),
+        (vec!["M. Noirtier"], 1),
+        (vec!["M. de Villefort", "Villefort"], 3),
+        (vec!["Miss Bennet"], 1),
+        (vec!["Mr. Bennet"], 1),
+        (vec!["Mrs. Bennet"], 2),
+        (vec!["père Dantès"], 1),
+    ]
+    .into_iter()
+    .map(|(l, n)| (l.into_iter().map(String::from).collect(), n))
+    .collect();
+    assert_eq!(groups, expected);
+    // One id per person whatever the request order, and across chapter prefixes.
     let reversed: Vec<&ArtifactRef> = sets.iter().rev().collect();
     assert_eq!(reconcile(&mut store, &reversed).1, cast);
+    let (_, first_two) = reconcile(&mut store, &[&sets[0], &sets[1]]);
+    assert_eq!(
+        candidate(&first_two, "Villefort")["candidate_id"],
+        candidate(&cast, "Villefort")["candidate_id"]
+    );
+}
+
+/// "said Mrs. Bennet" names Mrs. Bennet, never the candidate of "Bennet" (the man); "dit
+/// M. de Villefort" names Villefort. In slice mode a French line opened by `--` is dialogue.
+#[test]
+fn a_titled_reporting_clause_names_the_titled_candidate() {
+    let book = Book::new("en").chapter(
+        "c",
+        "C",
+        &[
+            ("e1", "“Dining out,” said Mrs. Bennet.", "narration"),
+            ("e2", "“Not I,” said Mr. Bennet.", "narration"),
+            ("e3", "Then Bennet left, and Mrs. Bennet too.", "narration"),
+        ],
+    );
+    let speakers = |book: &Book| -> Vec<Value> {
+        let mut store = Store::new();
+        let a = analyse_slice(&mut store, &book.slice("c"), &[]);
+        a.attribution.1["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["speaker_kind"] == "candidate")
+            .map(|d| {
+                a.candidates.1["candidates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["candidate_id"] == d["candidate_id"])
+                    .unwrap()["labels"]
+                    .clone()
+            })
+            .collect()
+    };
+    assert_eq!(
+        speakers(&book),
+        [json!(["Mrs. Bennet"]), json!(["Bennet", "Mr. Bennet"])]
+    );
+    let french = Book::new("fr").chapter(
+        "c",
+        "C",
+        &[
+            ("f1", "--Oui, dit M. de Villefort, je pars.", "narration"),
+            ("f2", "--Non, répondit Dantès.", "narration"),
+            ("f3", "Puis Villefort sortit, et Dantès resta.", "narration"),
+        ],
+    );
+    assert_eq!(
+        speakers(&french),
+        [
+            json!(["M. de Villefort", "Villefort"]),
+            json!(["M. de Villefort", "Villefort"]),
+            json!(["Dantès"])
+        ]
+    );
 }
 
 /// Version 1 and version 2 mention sets are never reconciled together: a whole-book set
@@ -1787,7 +1879,7 @@ fn a_version_2_artifact_that_still_names_the_book_is_rejected() {
 
 #[test]
 fn slice_mode_corrections_are_placed_by_span_id_only() {
-    let book = Book::new("en").chapter("c", "C", &[("b", "Alice said, \"Hello.\"", "narration")]);
+    let book = Book::new("en").chapter("c", "C", &[("b", "\"Hello,\" said Alice.", "narration")]);
     let mut store = Store::new();
     let a = analyse_slice(&mut store, &book.slice("c"), &[]);
     let span = a.segmentation.1["spans"]
@@ -1826,7 +1918,7 @@ fn slice_mode_corrections_are_placed_by_span_id_only() {
     // The anchor quote lies inside the span, but neither it nor the anchor range ever
     // places a slice-mode correction: the heuristic stands.
     assert_eq!(
-        attribute(correction("accepted-utterance-1", "Hello."))["speaker_kind"],
+        attribute(correction("accepted-utterance-1", "Hello,"))["speaker_kind"],
         "candidate"
     );
     assert_eq!(
