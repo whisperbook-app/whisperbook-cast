@@ -1,6 +1,6 @@
 [package]
 name = "whisperbook-cast"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 license = "MIT"
 description = "Evidence-based EN/FR cast proposals for Whisperbook"
@@ -15,6 +15,8 @@ serde_jcs = "0.1"
 sha2 = "0.10"
 regex = "1"
 llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["android-static-stdcxx"] }
+# en-speaker-ranker-v1: loads the ONNX Runtime library the app ships (1.28.2, C API 28) at run time.
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-28"] }
 
 [dev-dependencies]
 libc = "0.2"

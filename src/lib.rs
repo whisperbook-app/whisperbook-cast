@@ -3,11 +3,13 @@ mod ffi;
 mod inputs;
 use inputs::{InputSession, ValidatedReading};
 mod neural;
+mod ranker;
 pub use neural::{
     model_ref as neural_model_ref, unload_model as unload_neural_model, NeuralEngine,
 };
 mod rules;
 mod store;
+pub use ranker::{model_refs as ranker_model_refs, unload_model as unload_ranker_model};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -583,7 +585,8 @@ pub fn describe() -> Value {
             "input_schema_versions":input_versions(operation_id).into_iter().map(|(s,v)|json!({"schema_id":format!("whisperbook.{s}"),"versions":v})).collect::<Vec<_>>(),
             "output_schema_versions":[{"schema_id":format!("whisperbook.{}",output.0),"versions":output.1}],
             "features":operation_features(operation_id),"languages":OPERATION_LANGUAGES,"media_types":["application/json"],
-            "profiles":[profile("default",vec![]),profile("rules-en-fr-v1",vec![]),profile(neural::PROFILE,vec![neural::model_ref()])]
+            "profiles":[profile("default",vec![]),profile("rules-en-fr-v1",vec![]),profile(neural::PROFILE,vec![neural::model_ref()]),
+                json!({"profile_id":ranker::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":ranker::model_refs(),"settings":{},"languages":ranker::LANGUAGES,"features":profile_features(operation_id,ranker::PROFILE)})]
         })
     }).collect::<Vec<_>>();
     json!({"wire_version":"1.2.0","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","operations":operations,"diagnostic":false})
@@ -788,6 +791,7 @@ fn run_with_inputs(
     if p.adapter_id != "whisperbook-cast"
         || p.adapter_version != "1.0.0"
         || (p.profile_id != neural::PROFILE
+            && p.profile_id != ranker::PROFILE
             && (!p.model_assets.is_empty()
                 || !p.settings.is_empty()
                 || !["default", "rules-en-fr-v1"].contains(&p.profile_id.as_str())))
@@ -842,6 +846,16 @@ fn run_with_inputs(
             ));
         }
     }
+    let ranker = p.profile_id == ranker::PROFILE;
+    if ranker {
+        ranker::validate_profile(p)?;
+        if p.model_assets.iter().any(|r| !ctx.grants().contains(r)) {
+            return Err(Error::new(
+                "artifact_access_denied",
+                "ranker model asset is not explicitly granted",
+            ));
+        }
+    }
     // From here on every read verifies the transitive closure of what it names, once per
     // invocation, except in slice mode, which reads exactly the artifacts it names.
     inputs.dereference_closure(parsed.dereferences_closure());
@@ -879,7 +893,35 @@ fn run_with_inputs(
             validate_aux(inputs, &p.context, p.constraints.as_ref(), slice)?;
             let book = load_text(inputs, &p.reading_book, slice, &p.context)?;
             let seg = read_segmentation(inputs, &p.segmentation, &p.reading_book, &book, slice)?;
-            let mentions = rules::mentions_indexed(&book, &book.index, &seg, mode(slice))?;
+            let mut mentions = rules::mentions_indexed(&book, &book.index, &seg, mode(slice))?;
+            if ranker {
+                // en-speaker-ranker-v1 keeps "Mr. Bennet" and "Mrs. Bennet" apart (owner, 2026-11-19).
+                if slice {
+                    return Err(Error::new(
+                        "unsupported",
+                        "en-speaker-ranker-v1 reads whole books only",
+                    ));
+                }
+                let text: HashMap<&str, &str> = book
+                    .blocks
+                    .iter()
+                    .map(|b| (b.block_id.as_str(), b.text.as_str()))
+                    .collect();
+                let mut spans: HashMap<&str, Vec<&Range>> = HashMap::new();
+                for s in &seg.spans {
+                    spans.entry(s.block_id.as_str()).or_default().push(&s.range);
+                }
+                mentions = ranker::titles::extend(
+                    &seg.reading_book.sha256,
+                    |b| text.get(b).map(|t| t.to_string()),
+                    |b, start, end| {
+                        spans
+                            .get(b)
+                            .is_some_and(|r| r.iter().any(|r| r.start <= start && end <= r.end))
+                    },
+                    mentions,
+                );
+            }
             if slice {
                 ctx.write_json(
                     "whisperbook.mentions",
@@ -974,7 +1016,26 @@ fn run_with_inputs(
                 let _: Value = read(inputs, r, "whisperbook.attribution")?;
             }
             let scoped = chapter_candidates(&candidates, &sets, &p.reading_book, &seg.chapter_id);
-            let mut decisions = if neural {
+            let mut decisions = if ranker {
+                if slice {
+                    return Err(Error::new(
+                        "unsupported",
+                        "en-speaker-ranker-v1 attributes whole books only: its roster needs the source text and the previous chapter",
+                    ));
+                }
+                let proposal = ranker::attribute(
+                    ctx,
+                    inputs,
+                    &book,
+                    &p.reading_book,
+                    &seg,
+                    &candidates,
+                    &scoped,
+                    &sets,
+                )?;
+                observations = proposal.observations;
+                proposal.decisions
+            } else if neural {
                 let proposal = neural::attribute(ctx, &book, &seg, &scoped)?;
                 observations = proposal.observations;
                 proposal

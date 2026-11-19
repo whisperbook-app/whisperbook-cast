@@ -446,15 +446,27 @@ fn describe_is_a_conforming_capability_document() {
                     entry["profile_id"]
                 );
             }
-            assert_eq!(
-                entry["model_assets"].as_array().unwrap().len(),
-                usize::from(neural)
-            );
+            // The English speaker ranker pins two assets (graph, tokenizer) and reads English only.
+            let ranker = entry["profile_id"] == "en-speaker-ranker-v1";
+            let assets = if neural {
+                1
+            } else if ranker {
+                2
+            } else {
+                0
+            };
+            assert_eq!(entry["model_assets"].as_array().unwrap().len(), assets);
+            if ranker {
+                assert!(
+                    entry_languages.iter().all(|l| l.starts_with("en")),
+                    "{id}: ranker languages"
+                );
+            }
             identities.push(entry.to_string());
         }
         identities.sort();
         identities.dedup();
-        assert_eq!(identities.len(), 3, "{id}: entries are distinct tuples");
+        assert_eq!(identities.len(), 4, "{id}: entries are distinct tuples");
     }
     assert_eq!(
         operations,

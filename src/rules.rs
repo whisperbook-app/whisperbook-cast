@@ -167,7 +167,7 @@ pub(crate) fn validate_mentions(
 fn valid_range(t: &str, r: &Range) -> bool {
     r.start < r.end && r.end <= t.len() && t.is_char_boundary(r.start) && t.is_char_boundary(r.end)
 }
-fn id(prefix: &str, parts: &[&str]) -> String {
+pub(crate) fn id(prefix: &str, parts: &[&str]) -> String {
     format!(
         "{prefix}-{}",
         &store::digest(parts.join("\0").as_bytes())[..24]

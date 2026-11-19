@@ -1,0 +1,46 @@
+{
+  "profile": {
+    "profile_id": "en-speaker-ranker-v1",
+    "adapter_id": "whisperbook-cast",
+    "adapter_version": "1.0.0",
+    "model_assets": [
+      {"schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "2168a69e5267283c0bea760a79fad98686d74f07542eb4719d4348dbd6062b04", "media_type": "application/vnd.onnx", "byte_length": 603161133},
+      {"schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "9fd55248d51d33976b324fc11592e28071da7d41e0e9401dfb7082e30574b7b1", "media_type": "application/json", "byte_length": 2132967}
+    ],
+    "settings": {}
+  },
+  "source": {
+    "repository": "whisperbook-speaker-model",
+    "run": "runs/v3 (docs/journal.md, v3), exported by compress/onnx_ranker.py as runs/v3/onnx/ranker-fp32.onnx",
+    "base_model": "jhu-clsp/ettin-encoder-150m, revision as recorded in whisperbook-speaker-model docs/phase-1.md (45d08642849e…)",
+    "tokenizer": "tokenizer.json of the same base model, unchanged",
+    "training_data": "PDNC, the Project Dialogism Novel Corpus (16 training novels; The Age of Innocence for the threshold)",
+    "model_card": "whisperbook-speaker-model docs/phase-1.md and docs/phase-2.md"
+  },
+  "licence": {
+    "name": "MIT (Ettin weights and tokenizer); training labels PDNC, CC BY 4.0 (attribution: the LREC 2022 paper)",
+    "blocks_commercial_use": false,
+    "permissive_fallback": "this profile is the permissive path"
+  },
+  "runtime": {
+    "crate": "ort",
+    "version": "2.0.0-rc.13",
+    "features": ["std", "load-dynamic", "api-28"],
+    "onnx_runtime": "the app's own libonnxruntime.so, 1.28.2 (C API 28), loaded at run time; ORT_DYLIB_PATH overrides the path",
+    "intra_op_threads": 4,
+    "tokenizer": "Ettin's byte-level BPE, ported to Rust (src/ranker/tokenizer.rs); ids and offsets equal to the Python tokenizer on 2,657 scenes; no NFC (scenes NFC might change are skipped with an observation)",
+    "max_tokens_per_scene": 2048,
+    "window_characters": 4000,
+    "context_blocks": 2,
+    "max_roster": 40,
+    "order": "rules first (Cast's rule answer when one of its candidate's labels is in the roster), then the model's best name at the threshold, else unknown",
+    "name_to_candidate": "the candidate whose labels hold the name, else for a titled name its untitled form, else its last word; chapter candidates first, then the book's; unique matches only",
+    "mode": "whole book only; chapter slices are unsupported (the roster needs the source text and the previous chapter)",
+    "languages": ["en", "en-US", "en-GB"]
+  },
+  "paths": {
+    "cpu": {"profile_id": "en-speaker-ranker-v1", "graph": "fp32 ONNX", "threshold": 0.977, "threshold_source": "v3's own, set on The Age of Innocence at 95% open-line precision"},
+    "htp": {"profile_id": "en-speaker-ranker-v1-htp (proposed, not built)", "graph": "W8A16 branch graphs on the Hexagon v73 HTP (fix 1)", "threshold": 0.974, "threshold_source": "set on The Age of Innocence for fix 1's phone build", "licence": "QAIRT runtime libraries: Qualcomm AI Stack License (restricted); permissive fallback: the cpu path"}
+  },
+  "install": "Store the exact bytes of both assets as objects/<sha256> in the host-owned object store and grant both ArtifactRefs. No runtime network or automatic downloads."
+}

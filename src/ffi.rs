@@ -56,4 +56,5 @@ pub unsafe extern "C" fn wb_cast_free(value: *mut c_char) {
 #[no_mangle]
 pub extern "C" fn wb_cast_unload_model() {
     let _ = crate::unload_neural_model();
+    let _ = crate::unload_ranker_model();
 }
