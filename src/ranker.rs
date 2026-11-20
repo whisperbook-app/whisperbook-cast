@@ -21,12 +21,16 @@
 //! Whole-book mode only: the roster needs the book's source text and the previous chapter, which
 //! a chapter slice does not carry.
 //!
-//! Two paths, two profiles, each with its own threshold: `en-speaker-ranker-v1` runs the fp32
+//! Three paths, three profiles, each with its own threshold: `en-speaker-ranker-v1` runs the fp32
 //! graph on the CPU (0.977); `en-speaker-ranker-v1-htp` runs the encoder on the Hexagon HTP and
-//! its heads on the CPU (0.974, `npu`). Everything before the model is shared. One path is warm
-//! per process; asking for the other one unloads it first.
+//! its heads on the CPU (0.974, `npu`); `en-speaker-ranker-v1-gpu` runs the encoder in fp16 on the
+//! Adreno GPU and its heads on the CPU (0.977, `gpu`). Everything before the model is shared. One
+//! path is warm per process; asking for another one unloads it first.
 
+#[cfg(feature = "gpu")]
+pub mod adreno;
 pub(crate) mod encode;
+pub(crate) mod gpu;
 #[cfg(feature = "htp")]
 pub mod htp;
 pub(crate) mod npu;
@@ -77,14 +81,16 @@ pub fn model_refs() -> Vec<ArtifactRef> {
     ]
 }
 
-/// Whether `profile_id` is one of the ranker's two profiles.
+/// Whether `profile_id` is one of the ranker's three profiles.
 pub(crate) fn is_profile(profile_id: &str) -> bool {
-    profile_id == PROFILE || profile_id == npu::PROFILE
+    profile_id == PROFILE || profile_id == npu::PROFILE || profile_id == gpu::PROFILE
 }
 
 pub(crate) fn validate_profile(p: &ExecutionProfile) -> Result<(), Error> {
     let assets = if p.profile_id == npu::PROFILE {
         npu::model_refs()
+    } else if p.profile_id == gpu::PROFILE {
+        gpu::model_refs()
     } else {
         model_refs()
     };
@@ -141,6 +147,8 @@ enum Warm {
     Cpu(Loaded),
     #[cfg(feature = "htp")]
     Npu(Box<npu::Warm>),
+    #[cfg(feature = "gpu")]
+    Gpu(Box<gpu::Warm>),
 }
 
 static MODEL: Mutex<Option<Warm>> = Mutex::new(None);
@@ -265,6 +273,49 @@ fn score_npu(
     Err(Error::new(
         "unsupported",
         "this build of Cast has no NPU path",
+    ))
+}
+
+/// The GPU path's answers for `scenes`, loading it (and dropping another path) when it is not warm.
+#[cfg(feature = "gpu")]
+fn score_gpu(
+    ctx: &ExecutionContext,
+    guard: &mut Option<Warm>,
+    scenes: &[&Scene],
+    observations: &mut Vec<Value>,
+) -> Result<Vec<Answers>, Error> {
+    if !matches!(guard, Some(Warm::Gpu(_))) {
+        *guard = None;
+        *guard = Some(Warm::Gpu(Box::new(gpu::Warm::load(ctx)?)));
+    }
+    let Some(Warm::Gpu(warm)) = guard.as_mut() else {
+        return Err(model_error("model not loaded"));
+    };
+    let mut tally = gpu::Tally::default();
+    let scored = warm.score(ctx, scenes, &mut tally)?;
+    if let Some((ms, first)) = tally.loads {
+        let built = first.map_or(String::new(), |f| {
+            format!(" after building and keeping the kernels ({:.1} s)", f / 1e3)
+        });
+        observations.push(json!({"code":"ranker_gpu_load","severity":"info","message":format!("The GPU ({}) loaded the three buckets' graphs in {:.1} s{built}; System library QAIRT {}.", if warm.tier.is_empty() { "Adreno" } else { &warm.tier }, ms / 1e3, warm.system_build)}));
+    }
+    let [a, b, c] = tally.scenes;
+    if a + b + c > 0 {
+        observations.push(json!({"code":"ranker_gpu","severity":"info","message":format!("The GPU ran {} scene(s) in {:.1} s: {a} in the 1,024-token bucket, {b} in the 1,536, {c} in the 2,048.", a + b + c, tally.gpu_ms / 1e3)}));
+    }
+    Ok(scored)
+}
+
+#[cfg(not(feature = "gpu"))]
+fn score_gpu(
+    _: &ExecutionContext,
+    _: &mut Option<Warm>,
+    _: &[&Scene],
+    _: &mut Vec<Value>,
+) -> Result<Vec<Answers>, Error> {
+    Err(Error::new(
+        "unsupported",
+        "this build of Cast has no GPU path",
     ))
 }
 
@@ -532,7 +583,20 @@ pub(crate) fn attribute(
             format!("{profile_id}: this build of Cast has no NPU path (Cargo feature htp)"),
         ));
     }
-    let threshold = if npu { npu::THRESHOLD } else { THRESHOLD };
+    let gpu = profile_id == gpu::PROFILE;
+    if gpu && !cfg!(feature = "gpu") {
+        return Err(Error::new(
+            "unsupported",
+            format!("{profile_id}: this build of Cast has no GPU path (Cargo feature gpu)"),
+        ));
+    }
+    let threshold = if npu {
+        npu::THRESHOLD
+    } else if gpu {
+        gpu::THRESHOLD
+    } else {
+        THRESHOLD
+    };
     // Cast's default view, which v3 was trained on: this profile's titles stripped from the
     // mentions and the same reconcile run again (candidate ids depend on chapter and text only).
     let default_sets: HashMap<ArtifactRef, Arc<Mentions>> = all
@@ -724,6 +788,8 @@ pub(crate) fn attribute(
             .collect();
         let scored = if npu {
             score_npu(ctx, &mut guard, &runnable, &mut observations)?
+        } else if gpu {
+            score_gpu(ctx, &mut guard, &runnable, &mut observations)?
         } else {
             if !matches!(*guard, Some(Warm::Cpu(_))) {
                 // Verified once per process: length and SHA-256 of both pinned assets. Warm calls

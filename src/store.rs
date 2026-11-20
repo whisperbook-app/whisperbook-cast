@@ -178,7 +178,7 @@ impl ExecutionContext {
         &self.grants
     }
     /// The store's root, where the host also writes `profiles/<profile>.json` runtime configs.
-    #[cfg_attr(not(feature = "htp"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "htp", feature = "gpu")), allow(dead_code))]
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }

@@ -144,17 +144,17 @@ pub fn model_refs() -> Vec<ArtifactRef> {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RuntimeFile {
-    path: PathBuf,
-    sha256: String,
+pub(super) struct RuntimeFile {
+    pub(super) path: PathBuf,
+    pub(super) sha256: String,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RuntimeConfig {
-    runtime_version: String,
-    library: PathBuf,
-    runtime_files: Vec<RuntimeFile>,
+pub(super) struct RuntimeConfig {
+    pub(super) runtime_version: String,
+    pub(super) library: PathBuf,
+    pub(super) runtime_files: Vec<RuntimeFile>,
 }
 
 /// The QAIRT libraries the host configured, each checked against its pin.
@@ -164,12 +164,12 @@ pub(crate) struct Runtime {
     pub qnn_system: PathBuf,
 }
 
-fn unsupported(message: impl Into<String>) -> Error {
+pub(super) fn unsupported(message: impl Into<String>) -> Error {
     Error::new("unsupported", message)
 }
 
 /// SHA-256 of a regular file of `bytes` bytes; `None` when its length differs.
-fn file_sha(
+pub(super) fn file_sha(
     path: &Path,
     bytes: u64,
     check: &dyn Fn() -> Result<(), Error>,

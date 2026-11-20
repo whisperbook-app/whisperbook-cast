@@ -9,6 +9,10 @@ pub use neural::{
 };
 mod rules;
 mod store;
+/// The GPU path's bridge to QNN (feature `gpu`), public for `examples/gpu_probe.rs`.
+#[cfg(feature = "gpu")]
+#[doc(hidden)]
+pub use ranker::adreno as ranker_adreno;
 /// The NPU path's bridge to QNN (feature `htp`), public for `examples/htp_replay.rs`.
 #[cfg(feature = "htp")]
 #[doc(hidden)]
@@ -591,7 +595,8 @@ pub fn describe() -> Value {
             "features":operation_features(operation_id),"languages":OPERATION_LANGUAGES,"media_types":["application/json"],
             "profiles":[profile("default",vec![]),profile("rules-en-fr-v1",vec![]),profile(neural::PROFILE,vec![neural::model_ref()]),
                 json!({"profile_id":ranker::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":ranker::model_refs(),"settings":{},"languages":ranker::LANGUAGES,"features":profile_features(operation_id,ranker::PROFILE)}),
-                json!({"profile_id":ranker::npu::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":ranker::npu::model_refs(),"settings":{},"languages":ranker::LANGUAGES,"features":profile_features(operation_id,ranker::npu::PROFILE)})]
+                json!({"profile_id":ranker::npu::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":ranker::npu::model_refs(),"settings":{},"languages":ranker::LANGUAGES,"features":profile_features(operation_id,ranker::npu::PROFILE)}),
+                json!({"profile_id":ranker::gpu::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":ranker::gpu::model_refs(),"settings":{},"languages":ranker::LANGUAGES,"features":profile_features(operation_id,ranker::gpu::PROFILE)})]
         })
     }).collect::<Vec<_>>();
     json!({"wire_version":"1.2.0","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","operations":operations,"diagnostic":false})
