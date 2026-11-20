@@ -40,7 +40,41 @@
   },
   "paths": {
     "cpu": {"profile_id": "en-speaker-ranker-v1", "graph": "fp32 ONNX", "threshold": 0.977, "threshold_source": "v3's own, set on The Age of Innocence at 95% open-line precision"},
-    "htp": {"profile_id": "en-speaker-ranker-v1-htp (proposed, not built)", "graph": "W8A16 branch graphs on the Hexagon v73 HTP (fix 1)", "threshold": 0.974, "threshold_source": "set on The Age of Innocence for fix 1's phone build", "licence": "QAIRT runtime libraries: Qualcomm AI Stack License (restricted); permissive fallback: the cpu path"}
+    "htp": {
+      "profile_id": "en-speaker-ranker-v1-htp",
+      "graph": "fix 1: the encoder's 22 attention and 22 MLP graphs per bucket (1,024, 1,536 and 2,048 tokens), W8A16 with percentile weights, as QNN context binaries for the Hexagon v73 HTP (QAIRT 2.44.0.260225); the embedding, norms and residual stream in fp32 on the CPU (src/ranker/htp/bridge.c, Cargo feature htp); then heads.onnx through ONNX Runtime",
+      "threshold": 0.974,
+      "threshold_source": "set on The Age of Innocence for fix 1's phone build",
+      "model_assets": [
+        {"name": "heads.onnx", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "e2f5a8a104be6d653bba6e9c9cc629a8b9d6e5f39fccf8a629fe95ca85a0c3fd", "media_type": "application/vnd.onnx", "byte_length": 6589713},
+        {"name": "tokenizer.json (the cpu path's)", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "9fd55248d51d33976b324fc11592e28071da7d41e0e9401dfb7082e30574b7b1", "media_type": "application/json", "byte_length": 2132967},
+        {"name": "manifest.txt", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "a727af52b1d3405d5c86bb9edbc6e25ec2e6c368f6908e6b3d71d13283e8c2e3", "media_type": "text/plain", "byte_length": 257},
+        {"name": "emb.f32", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "2a3da5b03931c97120fe331c0d027f860a35a5a8538e3dc7b10d927931d96a20", "media_type": "application/octet-stream", "byte_length": 154730496},
+        {"name": "norms.f32", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "41d04d22d3c57cc246caa50bacefcef85c5d6867757531b5b2a5e68dd1084704", "media_type": "application/octet-stream", "byte_length": 138240},
+        {"name": "branches_T1024.bin", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "3bc9fbe80b7d90e6b2a93deb7104e0ae523042179617a7579c4cf5c0bf47d8f7", "media_type": "application/octet-stream", "byte_length": 127102976},
+        {"name": "branches_T1536.bin", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "984a3b3016ed5df62ce36f879f87553b0086ec736e4a064884230ef4a699bcdc", "media_type": "application/octet-stream", "byte_length": 147107840},
+        {"name": "branches_T2048_p0.bin", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "1bb56258f409f541e04cfe68cd8b266e2ec00ac081a3d180131255f6ca3fc5d4", "media_type": "application/octet-stream", "byte_length": 34373632},
+        {"name": "branches_T2048_p1.bin", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "796af37f695cc4bdf80cbe260c5a92b8c80808b7989bc2c86bc5920f5e697de9", "media_type": "application/octet-stream", "byte_length": 41271296},
+        {"name": "branches_T2048_p2.bin", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "f77f2fc2fca131b5b6fed1a17262e0df7ba00aa6e4eaa243d7c6e2a36773a7f9", "media_type": "application/octet-stream", "byte_length": 34476032},
+        {"name": "branches_T2048_p3.bin", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "baafbff528126e7593ed35ecdcedacef98dfecb95808d9b48b5b292d1351489e", "media_type": "application/octet-stream", "byte_length": 41197568}
+      ],
+      "model_assets_note": "in the profile's model_assets without the name fields, in this order; 589,121,017 bytes in all",
+      "runtime": {
+        "qairt": "2.44.0.260225, shipped by the host, never by Cast; Cast checks QNN's build id and the HTP architecture (v73)",
+        "config": "<store>/profiles/en-speaker-ranker-v1-htp.json: {runtime_version: \"2.44.0.260225\", library: <absolute path of libQnnHtp.so>, runtime_files: [{path, sha256}] for exactly the four libraries below}",
+        "libraries": [
+          {"name": "libQnnHtp.so", "sha256": "090e993822564851eab1405aff171643b21e644e3f696c95c96f2732aaed813a", "byte_length": 2778176},
+          {"name": "libQnnSystem.so", "sha256": "7e69258e1278cc9b2bb62dbc6e2a52c227a100d6505a13fd6324a87993d0bba8", "byte_length": 2983560},
+          {"name": "libQnnHtpV73Stub.so", "sha256": "ef0d0cbbdd423a81c19fb0f60d1451b602bcd60c08b3564f1c82e632fb59f157", "byte_length": 679168},
+          {"name": "libQnnHtpV73Skel.so", "sha256": "11c76e1d9bcc8a3168e47f73e48baba0da8e1ca03b7c429e4a5777eab5d20c5a", "byte_length": 10761464}
+        ],
+        "environment": "ADSP_LIBRARY_PATH must list the folder of libQnnHtpV73Skel.so (the DSP loads it through that path); the stub must be loadable by name (the app's nativeLibraryDir)",
+        "memory": "the HTP holds {1,024, 1,536} or {2,048}, not all three; within a call scenes run grouped, the 2,048 ones last, and the set is swapped back lazily",
+        "power": "the burst vote (DCVS off, maximum corners, RPC polling) is held only while a call's scenes run",
+        "errors": "no runtime config, another QAIRT version, ADSP_LIBRARY_PATH without the folder, not v73, no htp feature: unsupported; a library or asset off its pin, or another QNN build: integrity_failure; the HTP refusing memory: resource_exhausted, retryable; any other QNN or ONNX Runtime error: unavailable (model_inference)"
+      },
+      "licence": "QAIRT runtime libraries: Qualcomm AI Stack License (restricted); context binaries built with QAIRT; permissive fallback: the cpu path"
+    }
   },
-  "install": "Store the exact bytes of both assets as objects/<sha256> in the host-owned object store and grant both ArtifactRefs. No runtime network or automatic downloads."
+  "install": "Store the exact bytes of each path's assets as objects/<sha256> in the host-owned object store and grant every ArtifactRef of the profile used. The htp path also needs the runtime config above. No runtime network or automatic downloads."
 }

@@ -446,10 +446,15 @@ fn describe_is_a_conforming_capability_document() {
                     entry["profile_id"]
                 );
             }
-            // The English speaker ranker pins two assets (graph, tokenizer) and reads English only.
-            let ranker = entry["profile_id"] == "en-speaker-ranker-v1";
+            // The English speaker ranker pins two assets (graph, tokenizer) on the CPU path and
+            // eleven on the NPU path (heads, tokenizer, CPU weights, context binaries); both read
+            // English only.
+            let npu = entry["profile_id"] == "en-speaker-ranker-v1-htp";
+            let ranker = entry["profile_id"] == "en-speaker-ranker-v1" || npu;
             let assets = if neural {
                 1
+            } else if npu {
+                11
             } else if ranker {
                 2
             } else {
@@ -466,7 +471,7 @@ fn describe_is_a_conforming_capability_document() {
         }
         identities.sort();
         identities.dedup();
-        assert_eq!(identities.len(), 4, "{id}: entries are distinct tuples");
+        assert_eq!(identities.len(), 5, "{id}: entries are distinct tuples");
     }
     assert_eq!(
         operations,

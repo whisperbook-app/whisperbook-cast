@@ -177,6 +177,11 @@ impl ExecutionContext {
     pub fn grants(&self) -> &[ArtifactRef] {
         &self.grants
     }
+    /// The store's root, where the host also writes `profiles/<profile>.json` runtime configs.
+    #[cfg_attr(not(feature = "htp"), allow(dead_code))]
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
     /// Reads one granted JSON artifact and checks its envelope. A reference nested inside
     /// it is neither read nor required to be granted: only the operation's dereferenced
     /// set is read (`grants.dereferenced.v1`).

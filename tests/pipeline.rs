@@ -368,6 +368,71 @@ fn neural_profile_is_pinned_and_never_silently_falls_back() {
 }
 
 #[test]
+fn npu_ranker_profile_is_pinned_and_unsupported_without_the_htp_feature() {
+    let mut f = Fixture::new("Alice said, \"hello.\"");
+    let (s, _) = f.call(
+        "cast.segment",
+        json!({"reading_book":f.reading,"chapter_id":"ch"}),
+    );
+    let (m, _) = f.call(
+        "cast.mentions",
+        json!({"reading_book":f.reading,"segmentation":s}),
+    );
+    let (c, _) = f.call("cast.reconcile", json!({"mention_sets":[m]}));
+    let profile = describe()["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["operation_id"] == "cast.attribute")
+        .unwrap()["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["profile_id"] == "en-speaker-ranker-v1-htp")
+        .unwrap()
+        .clone();
+    let assets: Vec<ArtifactRef> = serde_json::from_value(profile["model_assets"].clone()).unwrap();
+    let mut inv = f.inv(
+        "cast.attribute",
+        json!({"reading_book":f.reading,"segmentation":s,"cast_candidates":c}),
+    );
+    inv.request.execution_profile.profile_id = "en-speaker-ranker-v1-htp".into();
+    // The CPU path's assets are not this profile's.
+    inv.request.execution_profile.model_assets = ranker_model_refs();
+    inv.request.input_artifacts.extend(ranker_model_refs());
+    let ctx = ExecutionContext::new(f.dir.path(), inv.request.input_artifacts.clone()).unwrap();
+    assert_eq!(
+        execute(&inv, &ctx).last().unwrap().body["error"]["code"],
+        "unsupported"
+    );
+    // Its own assets, not granted: refused before anything runs.
+    inv.request.execution_profile.model_assets = assets.clone();
+    let ctx = ExecutionContext::new(f.dir.path(), inv.request.input_artifacts.clone()).unwrap();
+    assert_eq!(
+        execute(&inv, &ctx).last().unwrap().body["error"]["code"],
+        "invalid_input"
+    );
+    // Granted: without the htp feature the path does not exist, and Cast never runs the CPU path instead.
+    inv.request.input_artifacts.extend(assets);
+    let ctx = ExecutionContext::new(f.dir.path(), inv.request.input_artifacts.clone()).unwrap();
+    let events = execute(&inv, &ctx);
+    let last = &events.last().unwrap().body;
+    assert_eq!(last["type"], "failed");
+    if cfg!(feature = "htp") {
+        return; // a build with the bridge goes on to the runtime config, which this store lacks
+    }
+    assert_eq!(last["error"]["code"], "unsupported");
+    assert!(
+        last["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Cargo feature htp"),
+        "{last}"
+    );
+    assert!(!events.iter().any(|e| e.body["type"] == "artifact"));
+}
+
+#[test]
 fn same_labels_in_different_chapters_remain_distinct_and_attribute_in_scope() {
     let mut f = Fixture::new("unused");
     let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();

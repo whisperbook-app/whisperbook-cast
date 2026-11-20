@@ -590,7 +590,8 @@ pub fn describe() -> Value {
             "output_schema_versions":[{"schema_id":format!("whisperbook.{}",output.0),"versions":output.1}],
             "features":operation_features(operation_id),"languages":OPERATION_LANGUAGES,"media_types":["application/json"],
             "profiles":[profile("default",vec![]),profile("rules-en-fr-v1",vec![]),profile(neural::PROFILE,vec![neural::model_ref()]),
-                json!({"profile_id":ranker::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":ranker::model_refs(),"settings":{},"languages":ranker::LANGUAGES,"features":profile_features(operation_id,ranker::PROFILE)})]
+                json!({"profile_id":ranker::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":ranker::model_refs(),"settings":{},"languages":ranker::LANGUAGES,"features":profile_features(operation_id,ranker::PROFILE)}),
+                json!({"profile_id":ranker::npu::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":ranker::npu::model_refs(),"settings":{},"languages":ranker::LANGUAGES,"features":profile_features(operation_id,ranker::npu::PROFILE)})]
         })
     }).collect::<Vec<_>>();
     json!({"wire_version":"1.2.0","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","operations":operations,"diagnostic":false})
@@ -795,7 +796,7 @@ fn run_with_inputs(
     if p.adapter_id != "whisperbook-cast"
         || p.adapter_version != "1.0.0"
         || (p.profile_id != neural::PROFILE
-            && p.profile_id != ranker::PROFILE
+            && !ranker::is_profile(&p.profile_id)
             && (!p.model_assets.is_empty()
                 || !p.settings.is_empty()
                 || !["default", "rules-en-fr-v1"].contains(&p.profile_id.as_str())))
@@ -850,7 +851,7 @@ fn run_with_inputs(
             ));
         }
     }
-    let ranker = p.profile_id == ranker::PROFILE;
+    let ranker = ranker::is_profile(&p.profile_id);
     if ranker {
         ranker::validate_profile(p)?;
         if p.model_assets.iter().any(|r| !ctx.grants().contains(r)) {
@@ -903,7 +904,10 @@ fn run_with_inputs(
                 if slice {
                     return Err(Error::new(
                         "unsupported",
-                        "en-speaker-ranker-v1 reads whole books only",
+                        format!(
+                            "{} reads whole books only",
+                            req.execution_profile.profile_id
+                        ),
                     ));
                 }
                 let text: HashMap<&str, &str> = book
@@ -1024,7 +1028,7 @@ fn run_with_inputs(
                 if slice {
                     return Err(Error::new(
                         "unsupported",
-                        "en-speaker-ranker-v1 attributes whole books only: its roster needs the source text and the previous chapter",
+                        format!("{} attributes whole books only: its roster needs the source text and the previous chapter", req.execution_profile.profile_id),
                     ));
                 }
                 let proposal = ranker::attribute(
@@ -1036,6 +1040,7 @@ fn run_with_inputs(
                     &candidates,
                     &scoped,
                     &sets,
+                    &req.execution_profile.profile_id,
                 )?;
                 observations = proposal.observations;
                 proposal.decisions

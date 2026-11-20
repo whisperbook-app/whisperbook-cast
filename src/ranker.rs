@@ -20,10 +20,16 @@
 //!
 //! Whole-book mode only: the roster needs the book's source text and the previous chapter, which
 //! a chapter slice does not carry.
+//!
+//! Two paths, two profiles, each with its own threshold: `en-speaker-ranker-v1` runs the fp32
+//! graph on the CPU (0.977); `en-speaker-ranker-v1-htp` runs the encoder on the Hexagon HTP and
+//! its heads on the CPU (0.974, `npu`). Everything before the model is shared. One path is warm
+//! per process; asking for the other one unloads it first.
 
 pub(crate) mod encode;
 #[cfg(feature = "htp")]
 pub mod htp;
+pub(crate) mod npu;
 pub(crate) mod scenes;
 pub(crate) mod titles;
 pub(crate) mod tokenizer;
@@ -71,11 +77,24 @@ pub fn model_refs() -> Vec<ArtifactRef> {
     ]
 }
 
+/// Whether `profile_id` is one of the ranker's two profiles.
+pub(crate) fn is_profile(profile_id: &str) -> bool {
+    profile_id == PROFILE || profile_id == npu::PROFILE
+}
+
 pub(crate) fn validate_profile(p: &ExecutionProfile) -> Result<(), Error> {
-    if p.profile_id != PROFILE || p.model_assets != model_refs() || !p.settings.is_empty() {
+    let assets = if p.profile_id == npu::PROFILE {
+        npu::model_refs()
+    } else {
+        model_refs()
+    };
+    if !is_profile(&p.profile_id) || p.model_assets != assets || !p.settings.is_empty() {
         return Err(Error::new(
             "unsupported",
-            "en-speaker-ranker-v1 requires its exact pinned model assets (graph, then tokenizer) and empty settings",
+            format!(
+                "{} requires its exact pinned model assets, in order, and empty settings",
+                p.profile_id
+            ),
         ));
     }
     Ok(())
@@ -117,8 +136,14 @@ struct Loaded {
     tokenizer: tokenizer::Tokenizer,
 }
 
-/// The process-warm model, as the neural profile keeps its own.
-static MODEL: Mutex<Option<Loaded>> = Mutex::new(None);
+/// The process-warm model of one path, as the neural profile keeps its own.
+enum Warm {
+    Cpu(Loaded),
+    #[cfg(feature = "htp")]
+    Npu(Box<npu::Warm>),
+}
+
+static MODEL: Mutex<Option<Warm>> = Mutex::new(None);
 
 /// Releases the warm model after current inference completes.
 pub fn unload_model() -> Result<(), Error> {
@@ -154,6 +179,9 @@ fn load(ctx: &ExecutionContext) -> Result<Loaded, Error> {
     Ok(Loaded { session, tokenizer })
 }
 
+/// One scene's answers: per kept span index, the best roster index and its probability.
+pub(crate) type Answers = HashMap<usize, (usize, f64)>;
+
 /// Softmax over one row of logits in f32, as torch computes it; returns the best roster index (the
 /// first of equal maxima) and its probability.
 fn best_name(row: &[f32], names: usize) -> (usize, f64) {
@@ -170,7 +198,7 @@ fn best_name(row: &[f32], names: usize) -> (usize, f64) {
 }
 
 /// The model's best roster name and its probability for each scene span that kept tokens.
-fn score(loaded: &mut Loaded, scene: &Scene) -> Result<HashMap<usize, (usize, f64)>, Error> {
+fn score(loaded: &mut Loaded, scene: &Scene) -> Result<Answers, Error> {
     use ort::value::Tensor;
     let x = encode::encode(scene, &loaded.tokenizer, MAX_TOKENS).map_err(model_error)?;
     let mut out = HashMap::new();
@@ -201,6 +229,43 @@ fn score(loaded: &mut Loaded, scene: &Scene) -> Result<HashMap<usize, (usize, f6
         out.insert(j, best_name(&logits[row * (r + 1)..(row + 1) * (r + 1)], r));
     }
     Ok(out)
+}
+
+/// The NPU path's answers for `scenes`, loading it (and dropping the CPU path) when it is not warm.
+#[cfg(feature = "htp")]
+fn score_npu(
+    ctx: &ExecutionContext,
+    guard: &mut Option<Warm>,
+    scenes: &[&Scene],
+    observations: &mut Vec<Value>,
+) -> Result<Vec<Answers>, Error> {
+    if !matches!(guard, Some(Warm::Npu(_))) {
+        *guard = None;
+        *guard = Some(Warm::Npu(Box::new(npu::Warm::load(ctx)?)));
+    }
+    let Some(Warm::Npu(warm)) = guard.as_mut() else {
+        return Err(model_error("model not loaded"));
+    };
+    let mut tally = npu::Tally::default();
+    let scored = warm.score(ctx, scenes, &mut tally)?;
+    let [a, b, c] = tally.scenes;
+    if a + b + c > 0 {
+        observations.push(json!({"code":"ranker_npu","severity":"info","message":format!("The HTP ran {} scene(s): {a} in the 1,024-token bucket, {b} in the 1,536, {c} in the 2,048; {} bucket load(s).", a + b + c, tally.loads)}));
+    }
+    Ok(scored)
+}
+
+#[cfg(not(feature = "htp"))]
+fn score_npu(
+    _: &ExecutionContext,
+    _: &mut Option<Warm>,
+    _: &[&Scene],
+    _: &mut Vec<Value>,
+) -> Result<Vec<Answers>, Error> {
+    Err(Error::new(
+        "unsupported",
+        "this build of Cast has no NPU path",
+    ))
 }
 
 pub(crate) struct Proposal {
@@ -452,13 +517,22 @@ pub(crate) fn attribute(
     all: &Candidates,
     scoped: &Candidates,
     sets: &HashMap<ArtifactRef, Arc<Mentions>>,
+    profile_id: &str,
 ) -> Result<Proposal, Error> {
     if !LANGUAGES.contains(&book.language.as_str()) {
         return Err(Error::new(
             "unsupported",
-            "en-speaker-ranker-v1 reads English books only",
+            format!("{profile_id} reads English books only"),
         ));
     }
+    let npu = profile_id == npu::PROFILE;
+    if npu && !cfg!(feature = "htp") {
+        return Err(Error::new(
+            "unsupported",
+            format!("{profile_id}: this build of Cast has no NPU path (Cargo feature htp)"),
+        ));
+    }
+    let threshold = if npu { npu::THRESHOLD } else { THRESHOLD };
     // Cast's default view, which v3 was trained on: this profile's titles stripped from the
     // mentions and the same reconcile run again (candidate ids depend on chapter and text only).
     let default_sets: HashMap<ArtifactRef, Arc<Mentions>> = all
@@ -636,24 +710,40 @@ pub(crate) fn attribute(
         let mut guard = MODEL
             .lock()
             .map_err(|_| model_error("model lock poisoned"))?;
-        if guard.is_none() {
-            // Verified once per process: length and SHA-256 of both pinned assets. Warm calls
-            // need no read: lib.rs checks on every invocation that both assets are granted, and
-            // `authorize` would apply the 32 MiB artifact limit to the 603 MB graph.
-            *guard = Some(load(ctx)?);
-        }
-        let Some(loaded) = guard.as_mut() else {
-            return Err(model_error("model not loaded"));
-        };
-        for scene in &scenes {
-            ctx.check()?;
-            if !tokenizer::surely_nfc(&scene.text)
-                || !scene.roster.iter().all(|n| tokenizer::surely_nfc(n))
-            {
-                skipped_scenes += 1;
-                continue;
+        // The NFC check: the tokenizer port has no normaliser.
+        let runnable: Vec<&Scene> = scenes
+            .iter()
+            .filter(|scene| {
+                let sure = tokenizer::surely_nfc(&scene.text)
+                    && scene.roster.iter().all(|n| tokenizer::surely_nfc(n));
+                if !sure {
+                    skipped_scenes += 1;
+                }
+                sure
+            })
+            .collect();
+        let scored = if npu {
+            score_npu(ctx, &mut guard, &runnable, &mut observations)?
+        } else {
+            if !matches!(*guard, Some(Warm::Cpu(_))) {
+                // Verified once per process: length and SHA-256 of both pinned assets. Warm calls
+                // need no read: lib.rs checks on every invocation that both assets are granted, and
+                // `authorize` would apply the 32 MiB artifact limit to the 603 MB graph.
+                *guard = None; // the other path's memory first
+                *guard = Some(Warm::Cpu(load(ctx)?));
             }
-            for (j, (best, p)) in score(loaded, scene)? {
+            let Some(Warm::Cpu(loaded)) = guard.as_mut() else {
+                return Err(model_error("model not loaded"));
+            };
+            let mut scored = Vec::with_capacity(runnable.len());
+            for scene in &runnable {
+                ctx.check()?;
+                scored.push(score(loaded, scene)?);
+            }
+            scored
+        };
+        for (scene, rows) in runnable.iter().zip(scored) {
+            for (j, (best, p)) in rows {
                 answers.insert(
                     scene.spans[j].span_id.clone(),
                     (scene.roster[best].clone(), p),
@@ -684,7 +774,7 @@ pub(crate) fn attribute(
             decisions.push(mapper.decision(rule)); // narration, or the rules' candidate stands
             continue;
         }
-        let model = answers.get(&s.span_id).filter(|(_, p)| *p >= THRESHOLD);
+        let model = answers.get(&s.span_id).filter(|(_, p)| *p >= threshold);
         decisions.push(match model.and_then(|(name, _)| candidate_for(name, scoped, all)) {
             Some((candidate, how)) => {
                 by_model += 1;

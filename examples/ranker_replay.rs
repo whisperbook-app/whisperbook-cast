@@ -6,11 +6,24 @@
 //!
 //! For each invocation it writes the events next to it (`<file>.events.ndjson`) and prints one
 //! line: the file, the milliseconds, the terminal event and its output references. At the end it
-//! prints the process's peak resident memory (`VmHWM`, Linux and Android only).
+//! prints the process's peak resident memory (`VmHWM`, Linux and Android only), unloads the ranker
+//! and prints `MemAvailable` before and after, then ends with `_exit`: QNN's own library teardown
+//! at exit crashed whisperbook-speaker-model's phase-2 runner (the NPU path).
 
 use std::io::Write;
 use std::time::Instant;
-use whisperbook_cast::{execute, ExecutionContext, Invocation};
+use whisperbook_cast::{execute, unload_ranker_model, ExecutionContext, Invocation};
+
+fn mem_available() -> String {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemAvailable:"))
+                .map(|l| l.split_whitespace().skip(1).collect::<Vec<_>>().join(" "))
+        })
+        .unwrap_or_else(|| "n/a".into())
+}
 
 fn vm_hwm() -> Option<String> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -89,4 +102,15 @@ fn main() {
         started.elapsed().as_secs_f64(),
         vm_hwm().unwrap_or_else(|| "n/a".into())
     );
+    let before = mem_available();
+    let t = Instant::now();
+    let unloaded = unload_ranker_model();
+    println!(
+        "unload: {:?} in {:.0} ms; MemAvailable {before} before, {} after",
+        unloaded.map_err(|e| e.message),
+        t.elapsed().as_secs_f64() * 1e3,
+        mem_available()
+    );
+    let _ = std::io::stdout().flush();
+    unsafe { libc::_exit(0) }
 }
