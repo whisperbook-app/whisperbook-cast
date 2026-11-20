@@ -134,9 +134,18 @@ fn load(ctx: &ExecutionContext) -> Result<Loaded, Error> {
     let tok_bytes = std::fs::read(&tok_path).map_err(Error::io)?;
     let tokenizer = tokenizer::Tokenizer::from_json(&tok_bytes).map_err(model_error)?;
     runtime()?;
+    // The CPU with every graph optimisation, as the phone benchmark ran it. `ort` sets the device
+    // policy MaxEfficiency ("currently the same as PreferNPU") on every session; on the Mac that
+    // sent parts of the graph to Core ML and made scenes six times slower. PreferCPU replaces it.
     let session = ort::session::Session::builder()
         .map_err(model_error)?
+        .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
+        .map_err(model_error)?
+        .with_optimization_level(ort::session::builder::GraphOptimizationLevel::All)
+        .map_err(model_error)?
         .with_intra_threads(THREADS)
+        .map_err(model_error)?
+        .with_inter_threads(1)
         .map_err(model_error)?
         .commit_from_file(&graph)
         .map_err(model_error)?;
@@ -626,13 +635,10 @@ pub(crate) fn attribute(
             .lock()
             .map_err(|_| model_error("model lock poisoned"))?;
         if guard.is_none() {
-            // Verified once per process: length and SHA-256 of both pinned assets.
+            // Verified once per process: length and SHA-256 of both pinned assets. Warm calls
+            // need no read: lib.rs checks on every invocation that both assets are granted, and
+            // `authorize` would apply the 32 MiB artifact limit to the 603 MB graph.
             *guard = Some(load(ctx)?);
-        } else {
-            // Warm: the bytes in memory are the pinned ones; each invocation must still grant them.
-            for r in model_refs() {
-                ctx.authorize(&r)?;
-            }
         }
         let Some(loaded) = guard.as_mut() else {
             return Err(model_error("model not loaded"));
