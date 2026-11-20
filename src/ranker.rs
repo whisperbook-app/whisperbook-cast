@@ -22,6 +22,8 @@
 //! a chapter slice does not carry.
 
 pub(crate) mod encode;
+#[cfg(feature = "htp")]
+pub mod htp;
 pub(crate) mod scenes;
 pub(crate) mod titles;
 pub(crate) mod tokenizer;

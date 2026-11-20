@@ -9,6 +9,10 @@ pub use neural::{
 };
 mod rules;
 mod store;
+/// The NPU path's bridge to QNN (feature `htp`), public for `examples/htp_replay.rs`.
+#[cfg(feature = "htp")]
+#[doc(hidden)]
+pub use ranker::htp as ranker_htp;
 pub use ranker::{model_refs as ranker_model_refs, unload_model as unload_ranker_model};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
