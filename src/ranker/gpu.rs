@@ -13,7 +13,8 @@
 //! **The runtime** is QAIRT 2.52.0.261104's `libQnnGpu.so` and `libQnnSystem.so`, which composes the DLC, which the
 //! host ships and names in `<store>/profiles/en-speaker-ranker-v1-gpu.json`, in the shape Voice reads
 //! (`runtime_version`, `library`, `runtime_files[{path, sha256}]`). Cast checks both against its pins, then QNN's build
-//! id. The NPU path's System library (2.44) cannot read a DLC written by 2.52 (QNN error 1002 on the phone).
+//! id. QAIRT 2.44's System library cannot read a DLC written by 2.52 (QNN error 1002 on the phone); the NPU path pins
+//! the same 2.52 System library, so a host ships one.
 //!
 //! **Kernels:** the GPU builds its kernels when the graphs are finalized. QNN keeps them in
 //! `<store>/cache/en-speaker-ranker-v1-gpu/kernels/` when the graphs are freed and reads them back the next time; on a
@@ -74,7 +75,7 @@ const GPU_LIBRARY: (&str, &str, u64) = (
 );
 
 /// The System libraries that may compose the DLC: QAIRT version, SHA-256, bytes. Only 2.52's reads it.
-const SYSTEM_LIBRARIES: [(&str, &str, u64); 1] = [(
+pub(super) const SYSTEM_LIBRARIES: [(&str, &str, u64); 1] = [(
     "2.52.0.261104",
     "a727710c45e3c8d92e555475c2476a7d68c5470a06103a2a32971632c2b88dff",
     4_225_544,

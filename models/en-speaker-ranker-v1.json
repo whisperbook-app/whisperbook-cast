@@ -60,11 +60,11 @@
       ],
       "model_assets_note": "in the profile's model_assets without the name fields, in this order; 589,121,017 bytes in all",
       "runtime": {
-        "qairt": "2.44.0.260225, shipped by the host, never by Cast; Cast checks QNN's build id and the HTP architecture (v73)",
+        "qairt": "2.44.0.260225's HTP backend, stub and skel, and 2.52.0.261104's libQnnSystem.so (the gpu path's; it only reads the context binaries' graph descriptions, and gave 2.44's logits on the phone), shipped by the host, never by Cast; Cast checks QNN's build id and the HTP architecture (v73)",
         "config": "<store>/profiles/en-speaker-ranker-v1-htp.json: {runtime_version: \"2.44.0.260225\", library: <absolute path of libQnnHtp.so>, runtime_files: [{path, sha256}] for exactly the four libraries below}",
         "libraries": [
           {"name": "libQnnHtp.so", "sha256": "090e993822564851eab1405aff171643b21e644e3f696c95c96f2732aaed813a", "byte_length": 2778176},
-          {"name": "libQnnSystem.so", "sha256": "7e69258e1278cc9b2bb62dbc6e2a52c227a100d6505a13fd6324a87993d0bba8", "byte_length": 2983560},
+          {"name": "libQnnSystem.so", "qairt": "2.52.0.261104", "sha256": "a727710c45e3c8d92e555475c2476a7d68c5470a06103a2a32971632c2b88dff", "byte_length": 4225544},
           {"name": "libQnnHtpV73Stub.so", "sha256": "ef0d0cbbdd423a81c19fb0f60d1451b602bcd60c08b3564f1c82e632fb59f157", "byte_length": 679168},
           {"name": "libQnnHtpV73Skel.so", "sha256": "11c76e1d9bcc8a3168e47f73e48baba0da8e1ca03b7c429e4a5777eab5d20c5a", "byte_length": 10761464}
         ],
@@ -93,7 +93,7 @@
           {"name": "libQnnGpu.so", "sha256": "9fa4e72580d73f5c4a46d8f021f68b752d784524c335832edcece6439e22903c", "byte_length": 13124424},
           {"name": "libQnnSystem.so", "sha256": "a727710c45e3c8d92e555475c2476a7d68c5470a06103a2a32971632c2b88dff", "byte_length": 4225544}
         ],
-        "system_library": "QAIRT 2.52.0.261104's libQnnSystem.so composes the DLC; 2.44.0.260225's (the htp path's) cannot read a DLC written by 2.52 (QNN error 1002 on the phone)",
+        "system_library": "QAIRT 2.52.0.261104's libQnnSystem.so composes the DLC, the same file the htp path pins; 2.44.0.260225's cannot read a DLC written by 2.52 (QNN error 1002 on the phone)",
         "kernels": "QNN keeps the built GPU kernels in <store>/cache/en-speaker-ranker-v1-gpu/kernels/ when the graphs are freed; a first load with none kept frees the graphs and loads them again at once",
         "memory": "the three buckets' graphs are resident together while the path is warm",
         "errors": "no runtime config, another QAIRT version, no gpu feature, no QNN System API 1.4: unsupported; a library or asset off its pin, or another QNN build: integrity_failure; the GPU refusing memory: resource_exhausted, retryable; a non-finite hidden state (fp16 range exceeded): invalid_model_output; any other QNN or ONNX Runtime error: unavailable (model_inference)"

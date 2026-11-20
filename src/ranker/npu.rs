@@ -7,11 +7,13 @@
 //! The profile is listed on every build. Without the `htp` feature it is `unsupported`; Cast never falls back to the
 //! CPU path on its own, the host chooses the path.
 //!
-//! **The runtime** is QAIRT 2.44.0.260225's four libraries, which the host ships and names in
-//! `<store>/profiles/en-speaker-ranker-v1-htp.json`, in the shape Voice reads (`runtime_version`, `library`,
-//! `runtime_files[{path, sha256}]`). Cast checks them against its own pins, because the context binaries run only on
-//! that exact runtime, then QNN's build id and the HTP architecture, and that `ADSP_LIBRARY_PATH` lists the folder of
-//! the DSP-side library (`libQnnHtpV73Skel.so`), which the DSP loads through it.
+//! **The runtime** is four libraries, which the host ships and names in `<store>/profiles/en-speaker-ranker-v1-htp.json`,
+//! in the shape Voice reads (`runtime_version`, `library`, `runtime_files[{path, sha256}]`): QAIRT 2.44.0.260225's HTP
+//! backend, stub and skel, because the context binaries run only on that exact runtime, and QAIRT 2.52.0.261104's
+//! `libQnnSystem.so`, which only reads the binaries' graph descriptions and is the one the GPU path needs, so that a
+//! host ships a single System library (it gave 2.44's logits on the phone). Cast checks each against its own pin, then
+//! QNN's build id and the HTP architecture, and that `ADSP_LIBRARY_PATH` lists the folder of the DSP-side library
+//! (`libQnnHtpV73Skel.so`), which the DSP loads through it.
 //!
 //! **Memory:** the HTP does not hold the three buckets at once (QNN refuses with its out-of-memory error), so the
 //! resident set is {1,024, 1,536} or {2,048}. Within a call the scenes run grouped, the 2,048 ones last; the set is
@@ -105,7 +107,20 @@ const ASSETS: [(&str, &str, &str, u64); 11] = [
     ),
 ];
 
-/// QAIRT 2.44.0.260225's runtime libraries for Android arm64 and the v73 HTP: name, SHA-256, bytes.
+/// The QAIRT build of the System library, which differs from the HTP libraries' (see the module's header).
+pub const SYSTEM_BUILD: &str = "2.52.0.261104";
+
+/// The QAIRT build a pinned library comes from.
+fn build_of(name: &str) -> &'static str {
+    if name == "libQnnSystem.so" {
+        SYSTEM_BUILD
+    } else {
+        QNN_BUILD
+    }
+}
+
+/// The runtime libraries for Android arm64 and the v73 HTP: name, SHA-256, bytes. QAIRT 2.44.0.260225's, but for
+/// 2.52.0.261104's `libQnnSystem.so`.
 const LIBRARIES: [(&str, &str, u64); 4] = [
     (
         "libQnnHtp.so",
@@ -114,8 +129,8 @@ const LIBRARIES: [(&str, &str, u64); 4] = [
     ),
     (
         "libQnnSystem.so",
-        "7e69258e1278cc9b2bb62dbc6e2a52c227a100d6505a13fd6324a87993d0bba8",
-        2_983_560,
+        "a727710c45e3c8d92e555475c2476a7d68c5470a06103a2a32971632c2b88dff",
+        4_225_544,
     ),
     (
         "libQnnHtpV73Stub.so",
@@ -193,8 +208,8 @@ pub(super) fn file_sha(
     Ok((total == bytes).then(|| format!("{:x}", hash.finalize())))
 }
 
-/// Reads `<store>/profiles/en-speaker-ranker-v1-htp.json` and checks the runtime it names: QAIRT 2.44.0.260225's four
-/// libraries, absolute paths, regular files, each hashed against Cast's pin; and `adsp`, the process's
+/// Reads `<store>/profiles/en-speaker-ranker-v1-htp.json` and checks the runtime it names: the four pinned libraries
+/// (`runtime_version` 2.44.0.260225, the HTP's), absolute paths, regular files, each hashed against Cast's pin; and `adsp`, the process's
 /// `ADSP_LIBRARY_PATH`, must list the folder of the DSP-side library.
 pub(crate) fn runtime(
     store: &Path,
@@ -206,7 +221,7 @@ pub(crate) fn runtime(
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(unsupported(format!(
-                "{PROFILE}: the NPU runtime is not configured; the host writes profiles/{PROFILE}.json naming QAIRT {QNN_BUILD}'s four libraries"
+                "{PROFILE}: the NPU runtime is not configured; the host writes profiles/{PROFILE}.json naming its four QAIRT libraries"
             )))
         }
         Err(e) => return Err(Error::io(e)),
@@ -230,7 +245,7 @@ pub(crate) fn runtime(
         let name = f.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let Some(&(_, sha, len)) = LIBRARIES.iter().find(|(n, _, _)| *n == name) else {
             return Err(unsupported(format!(
-                "{PROFILE}: runtime config: {} is not one of QAIRT {QNN_BUILD}'s four libraries",
+                "{PROFILE}: runtime config: {} is not one of the four QAIRT libraries",
                 f.path.display()
             )));
         };
@@ -243,8 +258,9 @@ pub(crate) fn runtime(
             return Err(Error::new(
                 "integrity_failure",
                 format!(
-                    "{PROFILE}: runtime config pins {name} at {}, not QAIRT {QNN_BUILD}'s",
-                    f.sha256
+                    "{PROFILE}: runtime config pins {name} at {}, not QAIRT {}'s",
+                    f.sha256,
+                    build_of(name)
                 ),
             ));
         }
@@ -258,7 +274,11 @@ pub(crate) fn runtime(
         if file_sha(&f.path, len, check)?.as_deref() != Some(sha) {
             return Err(Error::new(
                 "integrity_failure",
-                format!("{}: not QAIRT {QNN_BUILD}'s {name}", f.path.display()),
+                format!(
+                    "{}: not QAIRT {}'s {name}",
+                    f.path.display(),
+                    build_of(name)
+                ),
             ));
         }
         match name {
@@ -270,7 +290,7 @@ pub(crate) fn runtime(
     }
     if names.len() != LIBRARIES.len() || cfg.library.file_name() != Some("libQnnHtp.so".as_ref()) {
         return Err(unsupported(format!(
-            "{PROFILE}: runtime config: runtime_files must hold exactly QAIRT {QNN_BUILD}'s four libraries, with libQnnHtp.so as the library"
+            "{PROFILE}: runtime config: runtime_files must hold exactly the four QAIRT libraries, with libQnnHtp.so as the library"
         )));
     }
     let folder = skel
@@ -653,6 +673,18 @@ mod tests {
         config(dir.path(), &libs, QNN_BUILD, pin);
         let cancelled = || Err(Error::new("cancelled", "cancelled"));
         assert_eq!(code(runtime(dir.path(), None, &cancelled)), "cancelled");
+    }
+
+    #[test]
+    fn one_system_library_for_both_qnn_paths() {
+        assert_eq!(
+            (pin("libQnnSystem.so"), SYSTEM_BUILD),
+            (
+                super::super::gpu::SYSTEM_LIBRARIES[0].1.to_string(),
+                super::super::gpu::SYSTEM_LIBRARIES[0].0
+            )
+        );
+        assert_eq!(build_of("libQnnHtp.so"), QNN_BUILD);
     }
 
     #[test]
