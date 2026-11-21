@@ -6,6 +6,34 @@ use std::{
     sync::{Arc, Weak},
 };
 
+/// Validated, indexed readings this process built, per store root, newest last. A book's
+/// chapter calls all name the same reading book; each one used to decode, validate and index
+/// all of it again. An entry is used only when `VerifiedInputs::trust_verified` accepts the
+/// reading's closure for the invocation at hand (its grants, and files unchanged since).
+pub(crate) type ProcessReadings = VecDeque<(
+    (std::path::PathBuf, ArtifactRef),
+    Arc<ValidatedReading>,
+    usize,
+)>;
+// Two books at a time in a worker. Tests run in parallel in one process, each with its own
+// store, so a test build keeps more entries; `admit` is tested with the real limits.
+const PROCESS_READINGS: usize = if cfg!(test) { 1024 } else { 2 };
+const PROCESS_READING_BYTES: usize = 512 * 1024 * 1024;
+static PROCESS_READINGS_CACHE: std::sync::Mutex<ProcessReadings> =
+    std::sync::Mutex::new(VecDeque::new());
+fn process_readings<T>(f: impl FnOnce(&mut ProcessReadings) -> T) -> T {
+    f(&mut PROCESS_READINGS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Test only: forgets what this process verified and decoded for one store.
+#[cfg(test)]
+pub(crate) fn forget_process_inputs(root: &std::path::Path) {
+    process_readings(|p| p.retain(|((r, _), _, _)| r != root));
+    crate::store::forget_process_verified(root);
+}
+
 pub(crate) struct ValidatedReading {
     book: ReadingBook,
     pub(crate) index: rules::BookIndex,
@@ -131,16 +159,35 @@ impl<'a> InputSession<'a> {
                 return Ok(book);
             }
         }
+        expect_json(r, "whisperbook.reading_book")?;
+        let key = (self.context.root().to_path_buf(), r.clone());
+        let known = process_readings(|p| {
+            p.iter()
+                .find(|(k, _, _)| *k == key)
+                .map(|(_, book, bytes)| (book.clone(), *bytes))
+        });
+        if let Some((book, bytes)) = known {
+            if self.verified.trust_verified(r)? {
+                self.cache(r, TypedInput::Reading(book.clone()), bytes);
+                return Ok(book);
+            }
+            process_readings(|p| p.retain(|(k, _, _)| *k != key));
+        }
         let book: ReadingBook = self.read_closure(r, "whisperbook.reading_book")?;
         rules::validate_book(&book)?;
         self.context.check()?;
         let book = Arc::new(ValidatedReading::new(book));
         self.verified.forget_parsed(r);
-        self.cache(
-            r,
-            TypedInput::Reading(book.clone()),
-            reading_bytes(&book) + book.index.retained_bytes(),
-        );
+        let bytes = reading_bytes(&book) + book.index.retained_bytes();
+        self.cache(r, TypedInput::Reading(book.clone()), bytes);
+        process_readings(|p| {
+            admit(
+                p,
+                (key, book.clone(), bytes),
+                PROCESS_READINGS,
+                PROCESS_READING_BYTES,
+            )
+        });
         Ok(book)
     }
     pub(crate) fn segmentation(
@@ -211,6 +258,28 @@ impl<'a> InputSession<'a> {
             mentions_bytes(&mentions),
         );
         Ok(mentions)
+    }
+}
+
+/// Keeps the newest `max_count` readings within `max_bytes`; a reading larger than that is
+/// not kept at all.
+pub(crate) fn admit(
+    p: &mut ProcessReadings,
+    entry: (
+        (std::path::PathBuf, ArtifactRef),
+        Arc<ValidatedReading>,
+        usize,
+    ),
+    max_count: usize,
+    max_bytes: usize,
+) {
+    p.retain(|(k, _, _)| *k != entry.0);
+    if entry.2 > max_bytes {
+        return;
+    }
+    p.push_back(entry);
+    while p.len() > max_count || p.iter().map(|(_, _, b)| b).sum::<usize>() > max_bytes {
+        p.pop_front();
     }
 }
 
@@ -559,6 +628,7 @@ mod active_owner_tests {
         )
         .unwrap();
         for oversized in [false, true] {
+            forget_process_inputs(ctx.root());
             let mut inputs = InputSession::new(&ctx);
             let book = inputs.reading(&reading).unwrap();
             inputs.cache_limit = if oversized {
@@ -595,8 +665,15 @@ mod active_owner_tests {
             inputs.typed.clear();
             inputs.order.clear();
             inputs.cached_bytes = 0;
-            // Weak receipts keep no contents alive; an ownerless miss verifies
-            // and decodes again instead of relying on stale cached state.
+            // Weak receipts keep no contents alive. An ownerless miss takes this process's
+            // verified reading while its files are unchanged, and verifies and decodes again
+            // once the process has forgotten it.
+            inputs.reading(&reading).unwrap();
+            assert_eq!(inputs.verified.reads[&reading], 1);
+            forget_process_inputs(ctx.root());
+            inputs.typed.clear();
+            inputs.order.clear();
+            inputs.cached_bytes = 0;
             inputs.reading(&reading).unwrap();
             assert_eq!(inputs.verified.reads[&reading], 2);
         }

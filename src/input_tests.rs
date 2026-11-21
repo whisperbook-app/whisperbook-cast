@@ -138,8 +138,12 @@ fn thirty_six_chapter_global_attribution_verifies_reading_once_and_preserves_out
         let mut inputs = InputSession::new(&ctx);
         let (output, _) = run_with_inputs(&f.request(chapter), &ctx, &mut inputs).unwrap();
         // This is the real invocation seam: global candidates recursively refer
-        // to all 36 chapters, regardless of the selected chapter.
-        assert_eq!(inputs.verified.reads[&f.reading], 1);
+        // to all 36 chapters, regardless of the selected chapter. The first call reads the
+        // book once; later calls of this process reuse it (see the process-cache tests).
+        assert_eq!(
+            inputs.verified.reads.get(&f.reading).copied().unwrap_or(0),
+            usize::from(chapter == 0)
+        );
         assert!(inputs.verified.reads.values().all(|&reads| reads == 1));
         let first = inputs.reading(&f.reading).unwrap();
         assert!(Arc::ptr_eq(&first, &inputs.reading(&f.reading).unwrap()));
@@ -283,4 +287,74 @@ fn real_shape_global_evidence_reuses_one_actively_held_reading() {
     assert_eq!(inputs.test_cached_bytes(), 0);
     assert_eq!(cast.mention_sets.len(), 36);
     println!("synthetic_shape reading_bytes={} mentions=129336 candidates=9673 evidence=51536 typed_cache_budget=1 reading_reads={} seconds={:.6} output_sha256={}",f.reading.byte_length,inputs.verified.reads[&f.reading],started.elapsed().as_secs_f64(),output.sha256);
+}
+
+#[test]
+fn later_invocations_in_the_process_reuse_a_verified_unchanged_book() {
+    let f = BookFixture::new();
+    let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
+    for chapter in 0..36 {
+        run(&f.request(chapter), &ctx).unwrap();
+    }
+    // The reading book and its closure are read and checked once in this process, not
+    // once per chapter call.
+    let root = ctx.root().to_path_buf();
+    assert_eq!(store::test_reads(&root, &f.reading.sha256), 1);
+    assert_eq!(store::test_reads(&root, &f.book.raw_book.sha256), 1);
+}
+
+#[test]
+fn a_reused_book_still_needs_every_grant_and_an_unchanged_file() {
+    let f = BookFixture::new();
+    let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
+    run(&f.request(0), &ctx).unwrap();
+    // Without the raw book's grant, the verified closure is refused as before.
+    let partial: Vec<_> = f
+        .grants
+        .iter()
+        .filter(|g| **g != f.book.raw_book)
+        .cloned()
+        .collect();
+    let narrow = ExecutionContext::new(f.dir.path(), partial.clone()).unwrap();
+    let mut request = f.request(1);
+    request.input_artifacts = partial;
+    assert_eq!(
+        run(&request, &narrow).unwrap_err().code,
+        "artifact_access_denied"
+    );
+    // A file rewritten in place, at the same length, is read and checked again.
+    let path = f.dir.path().join("objects").join(&f.book.raw_book.sha256);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 2;
+    bytes[last] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        run(&f.request(1), &ctx).unwrap_err().code,
+        "artifact_integrity"
+    );
+}
+
+#[test]
+fn a_process_keeps_two_readings_within_its_byte_limit() {
+    let f = BookFixture::new();
+    let book = Arc::new(ValidatedReading::new(f.book.clone()));
+    let key = |i: u8| {
+        (
+            std::path::PathBuf::from(format!("/store{i}")),
+            f.reading.clone(),
+        )
+    };
+    let mut p = std::collections::VecDeque::new();
+    for i in 0..3 {
+        inputs::admit(&mut p, (key(i), book.clone(), 10), 2, 25);
+    }
+    assert_eq!(
+        p.iter().map(|(k, _, _)| k.clone()).collect::<Vec<_>>(),
+        vec![key(1), key(2)]
+    );
+    inputs::admit(&mut p, (key(3), book.clone(), 20), 2, 25);
+    assert_eq!(p.len(), 1);
+    inputs::admit(&mut p, (key(4), book.clone(), 26), 2, 25);
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].0, key(3));
 }

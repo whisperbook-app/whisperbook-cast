@@ -14,8 +14,82 @@ use std::{
 
 static TEMP: AtomicU64 = AtomicU64::new(0);
 
-/// One invocation's immutable verified inputs. This is deliberately separate
-/// from ExecutionContext: public reads and later invocations always reverify.
+/// Test only: how many times this process read each artifact's bytes, per store root.
+#[cfg(test)]
+static TEST_READS: std::sync::Mutex<Option<HashMap<(PathBuf, String), usize>>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
+pub(crate) fn test_reads(root: &Path, sha256: &str) -> usize {
+    TEST_READS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|reads| {
+            reads
+                .get(&(root.to_path_buf(), sha256.to_string()))
+                .copied()
+        })
+        .unwrap_or(0)
+}
+
+/// What an artifact's file was when its bytes were verified: device, inode, length and
+/// modification and change times. A later invocation of this process trusts that
+/// verification only while the file is still this file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Fingerprint {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+#[cfg(unix)]
+fn fingerprint(md: &fs::Metadata) -> Option<Fingerprint> {
+    use std::os::unix::fs::MetadataExt;
+    Some(Fingerprint {
+        dev: md.dev(),
+        ino: md.ino(),
+        len: md.size(),
+        mtime: (md.mtime(), md.mtime_nsec()),
+        ctime: (md.ctime(), md.ctime_nsec()),
+    })
+}
+#[cfg(not(unix))]
+fn fingerprint(_: &fs::Metadata) -> Option<Fingerprint> {
+    None
+}
+
+/// Artifacts this process has verified completely (bytes, digest, envelope, canonical
+/// JSON and, transitively, every reference inside), per store root, with the file each was
+/// read from and its direct references. A book's chapter calls name the same 25 MB reading
+/// book and its closure every time; without this, each call re-read and re-checked all of it.
+struct ProcessVerified {
+    entries: HashMap<(PathBuf, ArtifactRef), (Fingerprint, Vec<ArtifactRef>)>,
+    order: VecDeque<(PathBuf, ArtifactRef)>,
+}
+const PROCESS_VERIFIED_ENTRIES: usize = 16 * 1024;
+static PROCESS_VERIFIED: std::sync::Mutex<Option<ProcessVerified>> = std::sync::Mutex::new(None);
+fn process_verified<T>(f: impl FnOnce(&mut ProcessVerified) -> T) -> T {
+    let mut guard = PROCESS_VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(|| ProcessVerified {
+        entries: HashMap::new(),
+        order: VecDeque::new(),
+    }))
+}
+
+/// Test only: forgets what this process verified for one store.
+#[cfg(test)]
+pub(crate) fn forget_process_verified(root: &Path) {
+    process_verified(|p| {
+        p.entries.retain(|(r, _), _| r != root);
+        p.order.retain(|(r, _)| r != root);
+    });
+}
+
+/// One invocation's immutable verified inputs. This is deliberately separate from
+/// ExecutionContext: public reads always reverify. A later invocation of the same process
+/// reverifies an artifact unless this process verified it, with its whole closure, from a
+/// file that is unchanged since (`Fingerprint`); it still needs every grant of that closure.
 pub(crate) struct VerifiedInputs<'a> {
     context: &'a ExecutionContext,
     completed: HashSet<ArtifactRef>,
@@ -55,7 +129,7 @@ impl<'a> VerifiedInputs<'a> {
         if let Some(value) = self.parsed.get(r) {
             return Ok(value.clone());
         }
-        let bytes = self.context.read(r)?;
+        let (bytes, file) = self.context.read_fingerprinted(r)?;
         #[cfg(test)]
         {
             *self.reads.entry(r.clone()).or_default() += 1;
@@ -94,13 +168,27 @@ impl<'a> VerifiedInputs<'a> {
             }
             let mut refs = vec![];
             nested_refs(&value, &mut refs)?;
-            for dep in refs {
-                self.context.authorize(&dep)?;
-                if !self.completed.contains(&dep) {
-                    self.json_recursive(&dep, visiting)?;
+            for dep in &refs {
+                self.context.authorize(dep)?;
+                if !self.completed.contains(dep) && !self.trust_verified(dep)? {
+                    self.json_recursive(dep, visiting)?;
                 }
             }
             visiting.remove(r);
+            self.context.check()?;
+            if let Some(file) = file {
+                let key = (self.context.root.clone(), r.clone());
+                process_verified(|p| {
+                    if p.entries.insert(key.clone(), (file, refs)).is_none() {
+                        p.order.push_back(key);
+                        while p.order.len() > PROCESS_VERIFIED_ENTRIES {
+                            if let Some(old) = p.order.pop_front() {
+                                p.entries.remove(&old);
+                            }
+                        }
+                    }
+                });
+            }
         }
         self.context.check()?;
         self.completed.insert(r.clone());
@@ -117,6 +205,54 @@ impl<'a> VerifiedInputs<'a> {
             self.parsed.insert(r.clone(), value.clone());
         }
         Ok(value)
+    }
+
+    /// Takes an artifact as verified, with its whole closure, when this process verified it
+    /// from files that are still the same files: every member is authorised against this
+    /// invocation's grants (an ungranted member fails as it would on a full read) and its
+    /// file's fingerprint is checked, without reading it. False means verify it in full.
+    pub(crate) fn trust_verified(&mut self, r: &ArtifactRef) -> Result<bool, Error> {
+        let root = self.context.root.clone();
+        let mut members = vec![];
+        let complete = process_verified(|p| {
+            let mut stack = vec![r.clone()];
+            let mut seen = HashSet::new();
+            while let Some(m) = stack.pop() {
+                if !seen.insert(m.clone()) {
+                    continue;
+                }
+                match p.entries.get(&(root.clone(), m.clone())) {
+                    Some((file, deps)) => {
+                        stack.extend(deps.iter().cloned());
+                        members.push((m, *file));
+                    }
+                    None => return false,
+                }
+            }
+            true
+        });
+        if !complete {
+            return Ok(false);
+        }
+        for (m, _) in &members {
+            self.context.authorize(m)?;
+        }
+        for (m, file) in &members {
+            let unchanged = fs::symlink_metadata(root.join("objects").join(&m.sha256))
+                .ok()
+                .filter(|md| md.is_file() && !md.file_type().is_symlink())
+                .and_then(|md| fingerprint(&md))
+                == Some(*file);
+            if !unchanged {
+                process_verified(|p| p.entries.remove(&(root.clone(), m.clone())));
+                return Ok(false);
+            }
+        }
+        self.context.check()?;
+        for (m, _) in members {
+            self.completed.insert(m);
+        }
+        Ok(true)
     }
 
     /// Typed readings retain their own immutable data; release the large JSON
@@ -230,6 +366,14 @@ impl ExecutionContext {
         Ok(v)
     }
     pub fn read(&self, r: &ArtifactRef) -> Result<Vec<u8>, Error> {
+        self.read_fingerprinted(r).map(|(bytes, _)| bytes)
+    }
+    /// Reads and verifies an artifact, with its file's fingerprint when the file was the same
+    /// before and after the read (None otherwise, or where there are no fingerprints).
+    pub(crate) fn read_fingerprinted(
+        &self,
+        r: &ArtifactRef,
+    ) -> Result<(Vec<u8>, Option<Fingerprint>), Error> {
         self.authorize(r)?;
         let path = self.root.join("objects").join(&r.sha256);
         let md = fs::symlink_metadata(&path).map_err(Error::io)?;
@@ -246,8 +390,21 @@ impl ExecutionContext {
             ));
         }
         let bytes = fs::read(path).map_err(Error::io)?;
+        #[cfg(test)]
+        {
+            *TEST_READS
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .entry((self.root.clone(), r.sha256.clone()))
+                .or_default() += 1;
+        }
         verify(r, &bytes)?;
-        Ok(bytes)
+        let before = fingerprint(&md);
+        let after = fs::symlink_metadata(self.root.join("objects").join(&r.sha256))
+            .ok()
+            .and_then(|md| fingerprint(&md));
+        Ok((bytes, before.filter(|_| before == after)))
     }
     pub(crate) fn authorize(&self, r: &ArtifactRef) -> Result<(), Error> {
         self.check()?;
