@@ -133,6 +133,9 @@ impl BookFixture {
 #[test]
 fn thirty_six_chapter_global_attribution_verifies_reading_once_and_preserves_outputs() {
     let f = BookFixture::new();
+    // Only settled files are taken as verified by a later call (1.5.3); without this wait the
+    // later chapters read the book again whenever they start within two seconds of its writing.
+    settle();
     let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
     for chapter in 0..36 {
         let mut inputs = InputSession::new(&ctx);
@@ -395,4 +398,133 @@ fn a_process_keeps_two_readings_within_its_byte_limit() {
     inputs::admit(&mut p, (key(4), book.clone(), 26), 2, 25);
     assert_eq!(p.len(), 1);
     assert_eq!(p[0].0, key(3));
+}
+
+impl BookFixture {
+    /// The whole book's reconciliation, as a host sends it at a chapter start.
+    fn reconcile_payload(&self) -> Value {
+        json!({"mention_sets": self.mentions.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>()})
+    }
+    fn reconcile_request(&self) -> Request {
+        let mut request = self.request(0);
+        request.operation_id = "cast.reconcile".into();
+        request.payload = self.reconcile_payload();
+        request
+    }
+    fn warm_request(&self) -> WarmRequest {
+        WarmRequest {
+            operation_id: "cast.reconcile".into(),
+            payload: self.reconcile_payload(),
+        }
+    }
+    fn objects(&self) -> usize {
+        std::fs::read_dir(self.dir.path().join("objects"))
+            .unwrap()
+            .count()
+    }
+}
+
+/// A host warms Cast while another worker attributes the next chapter: the reconciliation that
+/// follows finds the reading book decoded and its closure verified, and reads none of it again
+/// (whisperbook-speaker-model, phase 4, step 5).
+#[test]
+fn a_warmed_process_reads_the_reading_book_once_for_the_reconciliation_after() {
+    let f = BookFixture::new();
+    settle();
+    let report = warm(f.dir.path(), &f.warm_request()).unwrap();
+    assert_eq!(report.mention_sets, 36);
+    let root = std::fs::canonicalize(f.dir.path()).unwrap();
+    assert_eq!(store::test_reads(&root, &f.reading.sha256), 1);
+    let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
+    let (output, _) = run(&f.reconcile_request(), &ctx).unwrap();
+    assert_eq!(output.schema_id, "whisperbook.cast_candidates");
+    assert_eq!(
+        store::test_reads(&root, &f.reading.sha256),
+        1,
+        "the reading book is not read again"
+    );
+    assert_eq!(store::test_reads(&root, &f.book.raw_book.sha256), 1);
+}
+
+#[test]
+fn a_warm_up_writes_nothing() {
+    let f = BookFixture::new();
+    let before = f.objects();
+    warm(f.dir.path(), &f.warm_request()).unwrap();
+    assert_eq!(f.objects(), before);
+    let warming = ExecutionContext::for_warm(f.dir.path()).unwrap();
+    assert_eq!(
+        warming
+            .write_json("whisperbook.mentions", &f.mentions[0].1)
+            .unwrap_err()
+            .code,
+        "unsupported"
+    );
+}
+
+/// The warm-up reads what the named roots lead to without a grant list (the owner's "Yes, build
+/// it", 2026-11-22); the reconciliation after it still needs every grant.
+#[test]
+fn a_warmed_book_still_needs_every_grant_of_the_reconciliation() {
+    let f = BookFixture::new();
+    settle();
+    warm(f.dir.path(), &f.warm_request()).unwrap();
+    let partial: Vec<_> = f
+        .grants
+        .iter()
+        .filter(|g| **g != f.book.raw_book)
+        .cloned()
+        .collect();
+    let narrow = ExecutionContext::new(f.dir.path(), partial.clone()).unwrap();
+    let mut request = f.reconcile_request();
+    request.input_artifacts = partial;
+    assert_eq!(
+        run(&request, &narrow).unwrap_err().code,
+        "artifact_access_denied"
+    );
+}
+
+#[test]
+fn only_a_reconciliation_can_be_warmed_and_a_missing_input_is_an_error() {
+    let f = BookFixture::new();
+    let mut request = f.warm_request();
+    request.operation_id = "cast.attribute".into();
+    assert_eq!(
+        warm(f.dir.path(), &request).unwrap_err().code,
+        "unsupported"
+    );
+    let mut missing = f.mentions[0].0.clone();
+    missing.sha256 = "0".repeat(64);
+    let request = WarmRequest {
+        operation_id: "cast.reconcile".into(),
+        payload: json!({"mention_sets": [missing]}),
+    };
+    assert!(warm(f.dir.path(), &request).is_err());
+}
+
+#[test]
+fn the_c_warm_up_answers_in_json_and_never_with_a_panic() {
+    use std::ffi::{CStr, CString};
+    let f = BookFixture::new();
+    let path = CString::new(f.dir.path().to_str().unwrap()).unwrap();
+    let call = |request: &str| unsafe {
+        let request = CString::new(request).unwrap();
+        let answer = ffi::wb_cast_warm(path.as_ptr(), request.as_ptr());
+        assert!(!answer.is_null());
+        let value: Value = serde_json::from_str(CStr::from_ptr(answer).to_str().unwrap()).unwrap();
+        ffi::wb_cast_free(answer);
+        value
+    };
+    let ok = call(
+        &serde_json::to_string(
+            &json!({"operation_id":"cast.reconcile","payload":f.reconcile_payload()}),
+        )
+        .unwrap(),
+    );
+    assert_eq!(ok["ok"], true);
+    assert_eq!(ok["mention_sets"], 36);
+    let refused = call("{not json");
+    assert_eq!(refused["ok"], false);
+    assert_eq!(refused["error"]["code"], "invalid_request");
+    assert!(unsafe { ffi::wb_cast_warm(std::ptr::null(), path.as_ptr()) }.is_null());
 }

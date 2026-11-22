@@ -52,6 +52,48 @@ pub unsafe extern "C" fn wb_cast_free(value: *mut c_char) {
     }
 }
 
+/// Fills this process's caches with what a later invocation will read (`crate::warm`), and
+/// writes nothing. `request_json` is `{"operation_id":"cast.reconcile","payload":{...}}`, the
+/// payload that operation will be sent. Returns UTF-8 JSON, `{"ok":true,"mention_sets":n}` or
+/// `{"ok":false,"error":{...}}`, to release with wb_cast_free; null only for a null or non-UTF-8
+/// argument.
+///
+/// # Safety
+/// Inputs must be valid NUL-terminated strings, alive for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn wb_cast_warm(
+    store_path: *const c_char,
+    request_json: *const c_char,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        if store_path.is_null() || request_json.is_null() {
+            return std::ptr::null_mut();
+        }
+        let (Ok(path), Ok(input)) = (
+            CStr::from_ptr(store_path).to_str(),
+            CStr::from_ptr(request_json).to_str(),
+        ) else {
+            return std::ptr::null_mut();
+        };
+        let answer = if input.len() > 4 * 1024 * 1024 {
+            Err(crate::Error::new(
+                "limit_exceeded",
+                "warm-up request too large",
+            ))
+        } else {
+            serde_json::from_str::<crate::WarmRequest>(input)
+                .map_err(|e| crate::Error::new("invalid_request", e.to_string()))
+                .and_then(|request| crate::warm(path, &request))
+        };
+        let answer = match answer {
+            Ok(report) => serde_json::json!({"ok": true, "mention_sets": report.mention_sets}),
+            Err(error) => serde_json::json!({"ok": false, "error": error}),
+        };
+        CString::new(answer.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
 /// Releases the process-warm local model; waits for current inference to finish.
 #[no_mangle]
 pub extern "C" fn wb_cast_unload_model() {

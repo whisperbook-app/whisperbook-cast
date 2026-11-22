@@ -10,6 +10,11 @@ char *wb_cast_call(const char *store_path, const char *invocation_json);
 void wb_cast_free(char *value);
 /* Releases the process-warm model after any active call completes. */
 void wb_cast_unload_model(void);
+/* Fills this process's caches for a coming cast.reconcile and writes nothing.
+ * request_json is {"operation_id":"cast.reconcile","payload":{...}}. Allocated
+ * JSON answer, {"ok":true,...} or {"ok":false,"error":{...}}, to free with
+ * wb_cast_free; NULL only for a NULL or non-UTF-8 argument. */
+char *wb_cast_warm(const char *store_path, const char *request_json);
 #ifdef __cplusplus
 }
 #endif

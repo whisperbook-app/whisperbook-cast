@@ -665,6 +665,95 @@ pub fn execute(invocation: &Invocation, context: &ExecutionContext) -> Vec<Event
     }
     events
 }
+/// The input phase of `cast.reconcile`: every input read and checked as the operation reads it,
+/// then the mention sets, in order.
+fn reconcile_inputs(
+    inputs: &mut InputSession<'_>,
+    p: &ReconcilePayload,
+) -> Result<Vec<(ArtifactRef, Mentions)>, Error> {
+    validate_aux(inputs, &p.context, p.corrections.as_ref(), false)?;
+    if let Some(r) = &p.accepted_cast {
+        let _: Value = read(inputs, r, "whisperbook.cast_snapshot")?;
+    }
+    // Decided from the references, before any byte is read: whole-book (version 1)
+    // and slice (version 2) mention sets name different scopes and never mix.
+    if p.mention_sets.iter().any(|r| r.schema_version == 2)
+        && p.mention_sets.iter().any(|r| r.schema_version != 2)
+    {
+        return Err(Error::new(
+            "incompatible_inputs",
+            "mention sets of version 1 and version 2 cannot be reconciled together",
+        ));
+    }
+    let mut sets = vec![];
+    for r in &p.mention_sets {
+        let m = validated_mentions(inputs, r)?;
+        if let Some(scope) = &p.scope {
+            if !scope.chapter_ids.contains(&m.chapter_id) {
+                return Err(Error::new(
+                    "incompatible_inputs",
+                    "mention set outside explicit reconciliation scope",
+                ));
+            }
+        }
+        sets.push((r.clone(), (*m).clone()));
+    }
+    Ok(sets)
+}
+
+/// What a host asks to warm: an operation and the payload it will send that operation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarmRequest {
+    pub operation_id: String,
+    pub payload: Value,
+}
+/// What a warm-up read: how many mention sets, each with its closure.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WarmReport {
+    pub mention_sets: usize,
+}
+
+/// Fills this process's caches with what a later `cast.reconcile` of [`WarmRequest::payload`]
+/// will read: each mention set's closure verified, and its reading book decoded and indexed.
+/// The first reconciliation in a process spent most of its time there, 7–11 s of 11–16 s on a
+/// phone for a long book; a host calls this while another worker attributes the next chapter
+/// (whisperbook-speaker-model, phase 4, step 5).
+///
+/// It is a process hint outside the wire protocol, as `wb_cast_unload_model` is: no event, no
+/// output, nothing written. It reads what the named roots lead to without a grant list; the
+/// reconciliation after it is granted, verified and fingerprinted as before.
+pub fn warm(root: impl AsRef<std::path::Path>, request: &WarmRequest) -> Result<WarmReport, Error> {
+    if request.operation_id != "cast.reconcile" {
+        return Err(Error::new(
+            "unsupported",
+            "only cast.reconcile can be warmed",
+        ));
+    }
+    let payload: ReconcilePayload = decode(request.payload.clone())?;
+    let mut refs = vec![];
+    store::nested_refs(&request.payload, &mut refs)?;
+    if let Some(r) = refs
+        .iter()
+        .find(|r| !advertised_input_version(&request.operation_id, r))
+    {
+        return Err(Error::new(
+            "unsupported",
+            format!(
+                "{} version {} is not an input version of {}",
+                r.schema_id, r.schema_version, request.operation_id
+            ),
+        ));
+    }
+    let ctx = ExecutionContext::for_warm(root)?;
+    let mut inputs = InputSession::new(&ctx);
+    inputs.dereference_closure(true);
+    let sets = reconcile_inputs(&mut inputs, &payload)?;
+    Ok(WarmReport {
+        mention_sets: sets.len(),
+    })
+}
+
 /// The answer to a request that was refused before `execute` could run it: one terminal
 /// `failed` event carrying the typed error. A process never exits without an event once an
 /// Invocation has been read.
@@ -962,33 +1051,7 @@ fn run_with_inputs(
             }
         }
         Parsed::Reconcile(p) => {
-            validate_aux(inputs, &p.context, p.corrections.as_ref(), false)?;
-            if let Some(r) = &p.accepted_cast {
-                let _: Value = read(inputs, r, "whisperbook.cast_snapshot")?;
-            }
-            // Decided from the references, before any byte is read: whole-book (version 1)
-            // and slice (version 2) mention sets name different scopes and never mix.
-            if p.mention_sets.iter().any(|r| r.schema_version == 2)
-                && p.mention_sets.iter().any(|r| r.schema_version != 2)
-            {
-                return Err(Error::new(
-                    "incompatible_inputs",
-                    "mention sets of version 1 and version 2 cannot be reconciled together",
-                ));
-            }
-            let mut sets = vec![];
-            for r in &p.mention_sets {
-                let m = validated_mentions(inputs, r)?;
-                if let Some(scope) = &p.scope {
-                    if !scope.chapter_ids.contains(&m.chapter_id) {
-                        return Err(Error::new(
-                            "incompatible_inputs",
-                            "mention set outside explicit reconciliation scope",
-                        ));
-                    }
-                }
-                sets.push((r.clone(), (*m).clone()));
-            }
+            let sets = reconcile_inputs(inputs, &p)?;
             let mut candidates = rules::reconcile(sets)?;
             candidates.base_cast = p.accepted_cast;
             ctx.write_json("whisperbook.cast_candidates", &candidates)

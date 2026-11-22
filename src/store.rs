@@ -291,6 +291,9 @@ pub struct ExecutionContext {
     grants: Vec<ArtifactRef>,
     pub cancelled: Arc<AtomicBool>,
     pub max_artifact_bytes: u64,
+    /// A warm-up's context (`crate::warm`): it reads what the roots it is given lead to, with no
+    /// grant list, and writes nothing.
+    warming: bool,
 }
 
 impl ExecutionContext {
@@ -321,6 +324,17 @@ impl ExecutionContext {
             grants,
             cancelled: Arc::new(AtomicBool::new(false)),
             max_artifact_bytes: 32 * 1024 * 1024,
+            warming: false,
+        })
+    }
+    /// The context of a warm-up (`crate::warm`). Every artifact counts as granted: a warm-up
+    /// reads only what the roots it names lead to, writes nothing and answers nothing it read.
+    /// What it leaves is this process's caches, which a later invocation uses only after its own
+    /// grants and each file's fingerprint are checked (`VerifiedInputs::trust_verified`).
+    pub(crate) fn for_warm(root: impl AsRef<Path>) -> Result<Self, Error> {
+        Ok(Self {
+            warming: true,
+            ..Self::new(root, vec![])?
         })
     }
     pub fn check(&self) -> Result<(), Error> {
@@ -441,7 +455,7 @@ impl ExecutionContext {
     pub(crate) fn authorize(&self, r: &ArtifactRef) -> Result<(), Error> {
         self.check()?;
         validate_ref(r)?;
-        if !self.grants.contains(r) {
+        if !self.warming && !self.grants.contains(r) {
             return Err(Error::new(
                 "artifact_access_denied",
                 "artifact is not explicitly granted",
@@ -510,6 +524,9 @@ impl ExecutionContext {
         value: &T,
     ) -> Result<ArtifactRef, Error> {
         self.check()?;
+        if self.warming {
+            return Err(Error::new("unsupported", "a warm-up writes nothing"));
+        }
         let bytes =
             serde_jcs::to_vec(value).map_err(|e| Error::new("invalid_output", e.to_string()))?;
         if bytes.len() as u64 > self.max_artifact_bytes {
