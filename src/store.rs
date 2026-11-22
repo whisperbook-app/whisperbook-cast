@@ -18,6 +18,11 @@ static TEMP: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static TEST_READS: std::sync::Mutex<Option<HashMap<(PathBuf, String), usize>>> =
     std::sync::Mutex::new(None);
+/// Test only: whether this process recorded `r`, read from the store at `root`, as verified.
+#[cfg(test)]
+pub(crate) fn test_recorded(root: &Path, r: &ArtifactRef) -> bool {
+    process_verified(|p| p.entries.contains_key(&(root.to_path_buf(), r.clone())))
+}
 #[cfg(test)]
 pub(crate) fn test_reads(root: &Path, sha256: &str) -> usize {
     TEST_READS
@@ -43,6 +48,11 @@ pub(crate) struct Fingerprint {
     mtime: (i64, i64),
     ctime: (i64, i64),
 }
+/// How long a file must have been left unchanged before this process takes it as verified.
+/// A filesystem stamps a file from a clock that ticks: on Linux two writes inside one tick
+/// (1 to 10 ms) leave the same times. Two seconds also cover a filesystem that keeps whole
+/// seconds. The Conductor and Voice apply the same rule.
+pub(crate) const SETTLED: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(unix)]
 fn fingerprint(md: &fs::Metadata) -> Option<Fingerprint> {
     use std::os::unix::fs::MetadataExt;
@@ -57,6 +67,16 @@ fn fingerprint(md: &fs::Metadata) -> Option<Fingerprint> {
 #[cfg(not(unix))]
 fn fingerprint(_: &fs::Metadata) -> Option<Fingerprint> {
     None
+}
+impl Fingerprint {
+    /// The file's last change, the later of its modification and change times, is at
+    /// least [`SETTLED`] before `now` (a time since the epoch). A time in the future is not
+    /// settled.
+    fn settled(&self, now: std::time::Duration) -> bool {
+        let at =
+            |(seconds, nanos): (i64, i64)| i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+        now.as_nanos() as i128 - at(self.mtime.max(self.ctime)) >= SETTLED.as_nanos() as i128
+    }
 }
 
 /// Artifacts this process has verified completely (bytes, digest, envelope, canonical
@@ -369,12 +389,18 @@ impl ExecutionContext {
         self.read_fingerprinted(r).map(|(bytes, _)| bytes)
     }
     /// Reads and verifies an artifact, with its file's fingerprint when the file was the same
-    /// before and after the read (None otherwise, or where there are no fingerprints).
+    /// before and after the read and has [`SETTLED`] (None otherwise, or where there are no
+    /// fingerprints).
     pub(crate) fn read_fingerprinted(
         &self,
         r: &ArtifactRef,
     ) -> Result<(Vec<u8>, Option<Fingerprint>), Error> {
         self.authorize(r)?;
+        // Read before the file is examined: a change made while it is examined carries a
+        // later time, so it is never taken as settled.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok();
         let path = self.root.join("objects").join(&r.sha256);
         let md = fs::symlink_metadata(&path).map_err(Error::io)?;
         if !md.is_file() || md.file_type().is_symlink() {
@@ -404,7 +430,13 @@ impl ExecutionContext {
         let after = fs::symlink_metadata(self.root.join("objects").join(&r.sha256))
             .ok()
             .and_then(|md| fingerprint(&md));
-        Ok((bytes, before.filter(|_| before == after)))
+        // Only a file that was the same before and after the read, and has settled, can be
+        // taken as verified later.
+        let settled = |file: &Fingerprint| now.is_some_and(|now| file.settled(now));
+        Ok((
+            bytes,
+            before.filter(|file| before == after && settled(file)),
+        ))
     }
     pub(crate) fn authorize(&self, r: &ArtifactRef) -> Result<(), Error> {
         self.check()?;

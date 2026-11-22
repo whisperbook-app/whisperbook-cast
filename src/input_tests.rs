@@ -289,9 +289,46 @@ fn real_shape_global_evidence_reuses_one_actively_held_reading() {
     println!("synthetic_shape reading_bytes={} mentions=129336 candidates=9673 evidence=51536 typed_cache_budget=1 reading_reads={} seconds={:.6} output_sha256={}",f.reading.byte_length,inputs.verified.reads[&f.reading],started.elapsed().as_secs_f64(),output.sha256);
 }
 
+/// Waits until every file written so far has settled.
+fn settle() {
+    std::thread::sleep(store::SETTLED + std::time::Duration::from_millis(150));
+}
+
+/// A file is taken as verified only once its last change is two seconds old: a filesystem
+/// stamps files from a clock that ticks, and a rewrite inside the tick of the last change
+/// would keep the same times. As the Conductor and Voice do.
+#[test]
+fn a_book_is_recorded_only_once_its_files_have_settled() {
+    let f = BookFixture::new();
+    let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
+    let root = ctx.root().to_path_buf();
+    // The same bytes written again: the reading book's file has just changed.
+    let path = root.join("objects").join(&f.reading.sha256);
+    std::fs::write(&path, std::fs::read(&path).unwrap()).unwrap();
+    run(&f.request(0), &ctx).unwrap();
+    assert!(
+        !store::test_recorded(&root, &f.reading),
+        "a fresh file is not recorded"
+    );
+    settle();
+    run(&f.request(1), &ctx).unwrap();
+    assert!(
+        store::test_recorded(&root, &f.reading),
+        "a settled file is recorded"
+    );
+    let reads = store::test_reads(&root, &f.reading.sha256);
+    run(&f.request(2), &ctx).unwrap();
+    assert_eq!(
+        store::test_reads(&root, &f.reading.sha256),
+        reads,
+        "and kept"
+    );
+}
+
 #[test]
 fn later_invocations_in_the_process_reuse_a_verified_unchanged_book() {
     let f = BookFixture::new();
+    settle();
     let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
     for chapter in 0..36 {
         run(&f.request(chapter), &ctx).unwrap();
@@ -306,6 +343,7 @@ fn later_invocations_in_the_process_reuse_a_verified_unchanged_book() {
 #[test]
 fn a_reused_book_still_needs_every_grant_and_an_unchanged_file() {
     let f = BookFixture::new();
+    settle();
     let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
     run(&f.request(0), &ctx).unwrap();
     // Without the raw book's grant, the verified closure is refused as before.
