@@ -308,33 +308,40 @@ fn candidates() -> Candidates {
                 candidate_id: "z-alice".into(),
                 labels: vec!["Alice".into(), "ALICE".into(), "alice".into()],
                 evidence: vec![],
+                gender: None,
             },
             Candidate {
                 candidate_id: "a-alice".into(),
                 labels: vec!["Alice".into()],
                 evidence: vec![],
+                gender: None,
             },
             Candidate {
                 candidate_id: "elodie".into(),
                 labels: vec!["ÉLODIE".into(), "E\u{301}LODIE".into()],
                 evidence: vec![],
+                gender: None,
             },
             Candidate {
                 candidate_id: "ipek".into(),
                 labels: vec!["i\u{307}pek".into()],
                 evidence: vec![],
+                gender: None,
             },
             Candidate {
                 candidate_id: "bob".into(),
                 labels: vec!["Bob".into()],
                 evidence: vec![],
+                gender: None,
             },
             Candidate {
                 candidate_id: "alias".into(),
                 labels: vec!["Alice".into(), "Élodie".into(), "Bob".into()],
                 evidence: vec![],
+                gender: None,
             },
         ],
+        storyteller_gender: None,
     }
 }
 

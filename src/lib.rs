@@ -1,5 +1,7 @@
 //! Standalone EN/FR cast proposals with explicit rules and pinned offline neural attribution.
 mod ffi;
+mod gender;
+pub use gender::Gender;
 mod inputs;
 use inputs::{InputSession, ValidatedReading};
 mod neural;
@@ -169,6 +171,9 @@ pub struct Candidate {
     pub candidate_id: String,
     pub labels: Vec<String>,
     pub evidence: Vec<CandidateEvidence>,
+    /// Version 2 only (`cast.candidate_gender.v1`): what the book's text says of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gender: Option<Gender>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Candidates {
@@ -177,6 +182,37 @@ pub struct Candidates {
     pub mention_sets: Vec<ArtifactRef>,
     pub base_cast: Option<ArtifactRef>,
     pub candidates: Vec<Candidate>,
+    /// Version 2 only: the gender of a first-person storyteller, `unknown` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storyteller_gender: Option<Gender>,
+}
+impl Candidates {
+    /// The version's shape: version 1 carries no gender, version 2 one on every candidate
+    /// and the storyteller's.
+    pub fn check_version(&self) -> Result<(), Error> {
+        let shaped = match self.schema_version {
+            1 => {
+                self.storyteller_gender.is_none()
+                    && self.candidates.iter().all(|c| c.gender.is_none())
+            }
+            2 => {
+                self.storyteller_gender.is_some()
+                    && self.candidates.iter().all(|c| c.gender.is_some())
+            }
+            _ => false,
+        };
+        if shaped {
+            Ok(())
+        } else {
+            Err(Error::new(
+                "invalid_artifact",
+                format!(
+                    "cast_candidates version {} has the wrong gender fields",
+                    self.schema_version
+                ),
+            ))
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -228,6 +264,9 @@ pub struct CharacterSheet {
 }
 /// Wire feature token for chapter-sized analysis inputs.
 const CHAPTER_SLICE_FEATURE: &str = "cast.chapter_slice.v1";
+/// cast.reconcile emits cast_candidates version 2: a gender per candidate and the
+/// storyteller's (whisperbook-contracts, protocol.md, "Voices by gender").
+pub const CANDIDATE_GENDER_FEATURE: &str = "cast.candidate_gender.v1";
 /// Artifact kinds a chapter-slice request may not carry as `context`: they would
 /// smuggle the whole book back in.
 const WHOLE_BOOK_SCHEMAS: [&str; 4] = [
@@ -545,13 +584,13 @@ fn input_versions(operation_id: &str) -> Vec<(&'static str, Vec<u32>)> {
             book,
             segmentation,
             mentions,
-            ("cast_candidates", vec![1]),
+            ("cast_candidates", vec![1, 2]),
             snapshot,
             corrections,
             ("attribution", vec![1, 2]),
         ],
         "cast.describe" => vec![
-            ("cast_candidates", vec![1]),
+            ("cast_candidates", vec![1, 2]),
             mentions,
             snapshot,
             corrections,
@@ -566,7 +605,7 @@ fn output_versions(operation_id: &str) -> (&'static str, Vec<u32>) {
     match operation_id {
         "cast.segment" => ("segmentation", vec![1, 2]),
         "cast.mentions" => ("mentions", vec![1, 2]),
-        "cast.reconcile" => ("cast_candidates", vec![1]),
+        "cast.reconcile" => ("cast_candidates", vec![1, 2]),
         "cast.attribute" => ("attribution", vec![1, 2]),
         _ => ("character_sheet", vec![1]),
     }
@@ -610,6 +649,9 @@ fn operation_features(operation_id: &str) -> Vec<&'static str> {
     }
     if is_analysis_operation(operation_id) {
         features.push(CHAPTER_SLICE_FEATURE);
+    }
+    if operation_id == "cast.reconcile" {
+        features.push(CANDIDATE_GENDER_FEATURE);
     }
     features.push(DEREFERENCED_FEATURE);
     features
@@ -699,6 +741,33 @@ fn reconcile_inputs(
         sets.push((r.clone(), (*m).clone()));
     }
     Ok(sets)
+}
+
+/// `cast.candidate_gender.v1`: reads each mention set's text and segmentation, as the
+/// mention sets were checked against (cached in this process), and makes `candidates`
+/// version 2.
+fn annotate_gender(
+    inputs: &mut InputSession<'_>,
+    candidates: &mut Candidates,
+    sets: &[(ArtifactRef, Mentions)],
+) -> Result<(), Error> {
+    let mut loaded = vec![];
+    for (r, m) in sets {
+        let slice = r.schema_version == 2;
+        let book = load_text(inputs, &m.reading_book, slice, &[])?;
+        let seg = read_segmentation(inputs, &m.segmentation, &m.reading_book, &book, slice)?;
+        loaded.push((book, seg));
+    }
+    let texts: Vec<gender::SetText> = loaded
+        .iter()
+        .map(|(book, seg)| gender::SetText {
+            book,
+            index: &book.index,
+            spans: &seg.spans,
+        })
+        .collect();
+    gender::annotate(candidates, sets, &texts);
+    Ok(())
 }
 
 /// What a host asks to warm: an operation and the payload it will send that operation.
@@ -816,6 +885,18 @@ fn read<T: serde::de::DeserializeOwned>(
     schema: &str,
 ) -> Result<T, Error> {
     inputs.read(r, schema)
+}
+/// A candidate proposal of either version, with the gender fields its version has.
+fn read_candidates(inputs: &mut InputSession<'_>, r: &ArtifactRef) -> Result<Candidates, Error> {
+    let cast: Candidates = read(inputs, r, "whisperbook.cast_candidates")?;
+    if cast.schema_version != r.schema_version {
+        return Err(Error::new(
+            "invalid_artifact",
+            "cast_candidates version differs from its reference",
+        ));
+    }
+    cast.check_version()?;
+    Ok(cast)
 }
 /// A request payload decoded into its operation's closed structure. The bool is slice mode.
 enum Parsed {
@@ -1051,9 +1132,16 @@ fn run_with_inputs(
             }
         }
         Parsed::Reconcile(p) => {
-            let sets = reconcile_inputs(inputs, &p)?;
-            let mut candidates = rules::reconcile(sets)?;
+            let mut sets = reconcile_inputs(inputs, &p)?;
+            let mut candidates = rules::reconcile_sets(&mut sets)?;
             candidates.base_cast = p.accepted_cast;
+            if req
+                .required_features
+                .iter()
+                .any(|f| f == CANDIDATE_GENDER_FEATURE)
+            {
+                annotate_gender(inputs, &mut candidates, &sets)?;
+            }
             ctx.write_json("whisperbook.cast_candidates", &candidates)
         }
         Parsed::Attribute(p, slice) => {
@@ -1064,8 +1152,7 @@ fn run_with_inputs(
             validate_aux(inputs, &p.context, p.constraints.as_ref(), slice)?;
             let book = load_text(inputs, &p.reading_book, slice, &p.context)?;
             let seg = read_segmentation(inputs, &p.segmentation, &p.reading_book, &book, slice)?;
-            let candidates: Candidates =
-                read(inputs, &p.cast_candidates, "whisperbook.cast_candidates")?;
+            let candidates = read_candidates(inputs, &p.cast_candidates)?;
             // Slice mode reads the mention sets the candidates name and nothing behind
             // them: another chapter's slice and segmentation are not part of this request.
             let sets = if slice {
@@ -1185,7 +1272,7 @@ fn run_with_inputs(
                 let _: Value = read(inputs, r, "whisperbook.cast_snapshot")?;
             }
             validate_aux(inputs, &p.context, p.constraints.as_ref(), false)?;
-            let cast: Candidates = read(inputs, &p.cast_candidates, "whisperbook.cast_candidates")?;
+            let cast = read_candidates(inputs, &p.cast_candidates)?;
             let sets = validate_candidates(inputs, &cast)?;
             let candidate = cast
                 .candidates
@@ -1211,7 +1298,7 @@ fn run_with_inputs(
             }
             evidence.sort();
             evidence.dedup();
-            ctx.write_json("whisperbook.character_sheet",&CharacterSheet {schema_id:"whisperbook.character_sheet".into(),schema_version:1,cast_candidates:p.cast_candidates,candidate_id:p.candidate_id,description:format!("Mentioned as {}. Gender: unknown. Age: unknown. Identity and voice characteristics require host review.",candidate.labels.join(" / ")),evidence})
+            ctx.write_json("whisperbook.character_sheet",&CharacterSheet {schema_id:"whisperbook.character_sheet".into(),schema_version:1,cast_candidates:p.cast_candidates,candidate_id:p.candidate_id,description:format!("Mentioned as {}. Gender: {}. Age: unknown. Identity and voice characteristics require host review.",candidate.labels.join(" / "),match candidate.gender {Some(Gender::Female)=>"female, from the book's text",Some(Gender::Male)=>"male, from the book's text",_=>"unknown"}),evidence})
         }
     };
     output.map(|artifact| (artifact, observations))
@@ -1466,7 +1553,7 @@ fn apply_corrections(
         Some(r) => Some(read::<Value>(inputs, r, "whisperbook.cast_snapshot")?),
         None => None,
     };
-    let cast: Candidates = read(inputs, candidates_ref, "whisperbook.cast_candidates")?;
+    let cast = read_candidates(inputs, candidates_ref)?;
     if let (Some(base), Some(snapshot)) = (&cast.base_cast, accepted_cast) {
         if base != snapshot {
             return Err(Error::new(
@@ -1622,6 +1709,7 @@ fn chapter_candidates(
             })
             .cloned()
             .collect(),
+        storyteller_gender: cast.storyteller_gender,
     }
 }
 /// Reads and fully validates every mention set a candidate proposal names, and returns
@@ -1735,13 +1823,16 @@ mod correction_tests {
                     candidate_id: "original-c0".into(),
                     labels: vec!["Mira".into()],
                     evidence: vec![],
+                    gender: None,
                 },
                 Candidate {
                     candidate_id: "original-c1".into(),
                     labels: vec!["Idris".into()],
                     evidence: vec![],
+                    gender: None,
                 },
             ],
+            storyteller_gender: None,
         };
         let candidates = writer
             .write_json("whisperbook.cast_candidates", &original)
