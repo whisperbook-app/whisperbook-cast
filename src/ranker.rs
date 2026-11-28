@@ -115,7 +115,7 @@ fn model_error(e: impl std::fmt::Display) -> Error {
 /// rather than `ort`'s panic.
 static RUNTIME: OnceLock<Result<(), String>> = OnceLock::new();
 
-fn runtime() -> Result<(), Error> {
+pub(crate) fn runtime() -> Result<(), Error> {
     RUNTIME
         .get_or_init(|| {
             let path = match std::env::var("ORT_DYLIB_PATH") {
@@ -162,17 +162,12 @@ pub fn unload_model() -> Result<(), Error> {
     Ok(())
 }
 
-fn load(ctx: &ExecutionContext) -> Result<Loaded, Error> {
-    let refs = model_refs();
-    let graph = ctx.verified_model_path(&refs[0])?;
-    let tok_path = ctx.verified_model_path(&refs[1])?;
-    let tok_bytes = std::fs::read(&tok_path).map_err(Error::io)?;
-    let tokenizer = tokenizer::Tokenizer::from_json(&tok_bytes).map_err(model_error)?;
-    runtime()?;
-    // The CPU with every graph optimisation, as the phone benchmark ran it. `ort` sets the device
-    // policy MaxEfficiency ("currently the same as PreferNPU") on every session; on the Mac that
-    // sent parts of the graph to Core ML and made scenes six times slower. PreferCPU replaces it.
-    let session = ort::session::Session::builder()
+/// The CPU path's session options, which the quick estimate's CPU probe (`crate::probe`) shares: every graph
+/// optimisation, `THREADS` intra-op threads, one inter-op thread. `ort` sets the device policy MaxEfficiency
+/// ("currently the same as PreferNPU") on every session; on the Mac that sent parts of the graph to Core ML and made
+/// scenes six times slower. PreferCPU replaces it.
+pub(crate) fn cpu_session_builder() -> Result<ort::session::builder::SessionBuilder, Error> {
+    ort::session::Session::builder()
         .map_err(model_error)?
         .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
         .map_err(model_error)?
@@ -181,7 +176,23 @@ fn load(ctx: &ExecutionContext) -> Result<Loaded, Error> {
         .with_intra_threads(THREADS)
         .map_err(model_error)?
         .with_inter_threads(1)
-        .map_err(model_error)?
+        .map_err(model_error)
+}
+
+/// SHA-256 of a file of `bytes` bytes; `None` when its length differs.
+pub(crate) fn file_sha(path: &std::path::Path, bytes: u64) -> Result<Option<String>, Error> {
+    npu::file_sha(path, bytes, &|| Ok(()))
+}
+
+fn load(ctx: &ExecutionContext) -> Result<Loaded, Error> {
+    let refs = model_refs();
+    let graph = ctx.verified_model_path(&refs[0])?;
+    let tok_path = ctx.verified_model_path(&refs[1])?;
+    let tok_bytes = std::fs::read(&tok_path).map_err(Error::io)?;
+    let tokenizer = tokenizer::Tokenizer::from_json(&tok_bytes).map_err(model_error)?;
+    runtime()?;
+    // The CPU with every graph optimisation, as the phone benchmark ran it.
+    let session = cpu_session_builder()?
         .commit_from_file(&graph)
         .map_err(model_error)?;
     Ok(Loaded { session, tokenizer })

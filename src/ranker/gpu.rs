@@ -220,6 +220,50 @@ pub(crate) fn runtime(
     }
 }
 
+/// The quick estimate's GPU probe (`crate::probe`): `qnn_gpu` and `qnn_system` must be regular files with the GPU
+/// pack's pinned bytes, as `runtime` checks them from a profile; returns the System library's QAIRT build.
+pub(crate) fn pinned_libraries(qnn_gpu: &Path, qnn_system: &Path) -> Result<&'static str, Error> {
+    let regular = |p: &Path| -> Result<(), Error> {
+        let md = std::fs::symlink_metadata(p).map_err(Error::io)?;
+        if !p.is_absolute() || !md.is_file() {
+            return Err(Error::new(
+                "integrity_failure",
+                format!("{}: not an absolute path to a regular file", p.display()),
+            ));
+        }
+        Ok(())
+    };
+    regular(qnn_gpu)?;
+    regular(qnn_system)?;
+    if qnn_gpu.file_name() != Some(GPU_LIBRARY.0.as_ref()) {
+        return Err(unsupported(format!(
+            "{}: not libQnnGpu.so",
+            qnn_gpu.display()
+        )));
+    }
+    if file_sha(qnn_gpu, GPU_LIBRARY.2, &|| Ok(()))?.as_deref() != Some(GPU_LIBRARY.1) {
+        return Err(Error::new(
+            "integrity_failure",
+            format!(
+                "{}: not QAIRT {QNN_BUILD}'s libQnnGpu.so",
+                qnn_gpu.display()
+            ),
+        ));
+    }
+    for &(build, sha, len) in &SYSTEM_LIBRARIES {
+        if file_sha(qnn_system, len, &|| Ok(()))?.as_deref() == Some(sha) {
+            return Ok(build);
+        }
+    }
+    Err(Error::new(
+        "integrity_failure",
+        format!(
+            "{}: not one of Cast's pinned libQnnSystem.so",
+            qnn_system.display()
+        ),
+    ))
+}
+
 /// Where QNN keeps this path's built GPU kernels.
 pub(crate) fn kernel_dir(store: &Path) -> PathBuf {
     store.join("cache").join(PROFILE).join("kernels")

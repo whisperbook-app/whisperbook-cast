@@ -5,6 +5,7 @@ pub use gender::Gender;
 mod inputs;
 use inputs::{InputSession, ValidatedReading};
 mod neural;
+mod probe;
 mod ranker;
 pub use neural::{
     model_ref as neural_model_ref, unload_model as unload_neural_model, NeuralEngine,
