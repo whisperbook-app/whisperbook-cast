@@ -212,6 +212,7 @@ fn unrelated_chapter_invalid_ranges_and_mention_text_are_still_rejected() {
             mention_sets: vec![mentions],
             base_cast: None,
             candidates: vec![],
+            storyteller_gender: None,
         };
         f.candidates.0 = f.put("whisperbook.cast_candidates", &cast);
         let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
@@ -271,8 +272,10 @@ fn real_shape_global_evidence_reuses_one_actively_held_reading() {
                 candidate_id: format!("candidate-{i}"),
                 labels: vec!["Alice".into()],
                 evidence: vec![],
+                gender: None,
             })
             .collect(),
+        storyteller_gender: None,
     };
     for i in 0..51_536 {
         cast.candidates[i % 9_673].evidence.push(CandidateEvidence {

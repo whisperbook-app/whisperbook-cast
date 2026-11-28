@@ -94,6 +94,28 @@ pub unsafe extern "C" fn wb_cast_warm(
     .unwrap_or(std::ptr::null_mut())
 }
 
+/// Times one of the quick estimate's probes (`crate::probe`) and writes nothing. `request_json` is
+/// `{"path":"cpu"|"gpu","graph":"<absolute path>","seed":n,"warmups":2,"runs":5,"gpu":{...}}`. Returns UTF-8 JSON,
+/// `{"ok":true,"path":...,"load_ms":...,"first_ms":...,"median_ms":...,"runs_ms":[...]}` or
+/// `{"ok":false,"error":{...}}`, to release with wb_cast_free; null only for a null or non-UTF-8 argument.
+///
+/// # Safety
+/// The input must be a valid NUL-terminated string, alive for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn wb_cast_probe(request_json: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        if request_json.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(input) = CStr::from_ptr(request_json).to_str() else {
+            return std::ptr::null_mut();
+        };
+        let answer = crate::probe::answer(input);
+        CString::new(answer.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
 /// Releases the process-warm local model; waits for current inference to finish.
 #[no_mangle]
 pub extern "C" fn wb_cast_unload_model() {

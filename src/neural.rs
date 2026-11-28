@@ -777,6 +777,7 @@ mod tests {
             mention_sets: vec![],
             base_cast: None,
             candidates: vec![],
+            storyteller_gender: None,
         };
         let (p, e) = prompt(&b, &s, &c, 0, 0).unwrap();
         assert_eq!(p.matches("<|im_end|>").count(), 2);
@@ -830,6 +831,7 @@ mod tests {
             mention_sets: vec![],
             base_cast: None,
             candidates: vec![],
+            storyteller_gender: None,
         };
         let (text, source) = prompt(&b, &s, &c, 1, 4).unwrap();
         assert!(!text.contains("Alice said"));
@@ -866,11 +868,13 @@ mod tests {
             candidate_id: "alice".into(),
             labels: vec!["Alice".into()],
             evidence: vec![],
+            gender: None,
         };
         let tom = Candidate {
             candidate_id: "tom".into(),
             labels: vec!["Tom".into()],
             evidence: vec![],
+            gender: None,
         };
         let mut evidence = vec![
             Evidence {
@@ -926,11 +930,13 @@ mod tests {
             candidate_id: "elsa".into(),
             labels: vec!["Elsa".into()],
             evidence: vec![],
+            gender: None,
         };
         let tom = Candidate {
             candidate_id: "tom".into(),
             labels: vec!["Tom".into()],
             evidence: vec![],
+            gender: None,
         };
         for (antecedent, report) in [
             ("Elsa placed her coat beside Tom.", "she asked."),
@@ -996,7 +1002,9 @@ mod tests {
                 candidate_id: "actual-candidate".into(),
                 labels: vec!["Alice".into()],
                 evidence: vec![],
+                gender: None,
             }],
+            storyteller_gender: None,
         };
         for bad in [
             r#"{"basis":"named_reporting","speaker":"C1","evidence":["E0"]}"#,

@@ -1,6 +1,6 @@
 # whisperbook-cast
 
-An independent Rust processor (release 1.5.4) that proposes, from source evidence, who speaks each line of an English or French book; results are proposals for the host to review, never accepted identities.
+An independent Rust processor (release 1.7.0) that proposes, from source evidence, who speaks each line of an English or French book; results are proposals for the host to review, never accepted identities.
 
 ```mermaid
 flowchart LR
@@ -27,7 +27,7 @@ flowchart TD
 | --- | --- |
 | `cast.segment` | Chapter-scoped sentence spans with UTF-8 byte offsets; quotes, guillemets, dialogue dashes |
 | `cast.mentions` | Capitalized name candidates and EN/FR pronouns with exact ranges |
-| `cast.reconcile` | Exact normalized name grouping; per chapter (v1) or across chapter slices (v2) |
+| `cast.reconcile` | Exact normalized name grouping; per chapter (v1) or across chapter slices (v2); with `cast.candidate_gender.v1`, a gender per candidate and the storyteller's |
 | `cast.attribute` | Rules, Qwen3, or speaker-ranker profile (above) |
 | `cast.describe` | Mention-backed labels; gender and age left unknown |
 
@@ -48,7 +48,7 @@ cargo run -- execute --store /tmp/cast-objects < invocation.json   # v1 invocati
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --locked
 ```
 
-Native hosts link `staticlib` or `cdylib` through [include/whisperbook_cast.h](include/whisperbook_cast.h): `wb_cast_call` / `wb_cast_free`, `wb_cast_warm`, `wb_cast_unload_model`. The model-free test suite downloads no weights.
+Native hosts link `staticlib` or `cdylib` through [include/whisperbook_cast.h](include/whisperbook_cast.h): `wb_cast_call` / `wb_cast_free`, `wb_cast_warm`, `wb_cast_probe` (the app's quick-estimate timing), `wb_cast_unload_model`. The model-free test suite downloads no weights.
 
 ## Docs
 

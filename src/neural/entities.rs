@@ -377,13 +377,16 @@ mod tests {
                     candidate_id: "original-mira".into(),
                     labels: vec!["Mira".into()],
                     evidence: vec![],
+                    gender: None,
                 },
                 Candidate {
                     candidate_id: "original-idris".into(),
                     labels: vec!["Idris".into()],
                     evidence: vec![],
+                    gender: None,
                 },
             ],
+            storyteller_gender: None,
         };
         let retained = validate(
             r#"{"entities":[{"evidence":["N1"],"identity_ambiguous":false,"id":"C1"}]}"#,
@@ -423,7 +426,7 @@ mod tests {
             let dummy=model_ref();
             let book=ReadingBook{schema_id:"whisperbook.reading_book".into(),schema_version:1,raw_book:dummy.clone(),source_map:vec![],language:language.into(),chapters:vec![Chapter{chapter_id:"ch".into(),title:"".into(),block_ids:vec!["b".into()]}],blocks:vec![Block{block_id:"b".into(),text:text.into(),role:"narration".into(),source_ranges:vec![]}],coverage:json!({"status":"partial"})};
             let segmentation=Segmentation{schema_id:"whisperbook.segmentation".into(),schema_version:1,reading_book:dummy,chapter_id:"ch".into(),spans:rules::segment(&book,"ch").unwrap()};
-            let candidate=Candidate{candidate_id:"candidate".into(),labels:vec![label.into()],evidence:vec![]};
+            let candidate=Candidate{candidate_id:"candidate".into(),labels:vec![label.into()],evidence:vec![], gender: None,};
             assert_eq!(source_policy(&book,&segmentation,&candidate),expected,"{text}");
         }
     }
@@ -449,7 +452,9 @@ mod tests {
                 candidate_id: "catherine".into(),
                 labels: vec!["Catherine".into()],
                 evidence: vec![],
+                gender: None,
             }],
+            storyteller_gender: None,
         };
         let selection = validate(
             r#"{"entities":[{"evidence":["N0"],"identity_ambiguous":true,"id":"C0"}]}"#,
@@ -485,13 +490,16 @@ mod tests {
                     candidate_id: "mira".into(),
                     labels: vec!["Mira".into()],
                     evidence: vec![],
+                    gender: None,
                 },
                 Candidate {
                     candidate_id: "idris".into(),
                     labels: vec!["Idris".into()],
                     evidence: vec![],
+                    gender: None,
                 },
             ],
+            storyteller_gender: None,
         };
         assert_eq!(
             validate(

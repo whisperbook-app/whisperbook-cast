@@ -46,7 +46,7 @@ impl BookIndex {
                 .collect(),
         }
     }
-    fn block<'a>(&self, book: &'a ReadingBook, id: &str) -> Option<&'a Block> {
+    pub(crate) fn block<'a>(&self, book: &'a ReadingBook, id: &str) -> Option<&'a Block> {
         self.blocks.get(id).map(|&i| &book.blocks[i])
     }
 }
@@ -1193,6 +1193,11 @@ impl GroupKey {
     }
 }
 pub(crate) fn reconcile(mut sets: Vec<(ArtifactRef, Mentions)>) -> Result<Candidates, Error> {
+    reconcile_sets(&mut sets)
+}
+/// `reconcile`, leaving `sets` sorted by digest and without repeats, as the candidates
+/// name them, for a later pass over the same mentions (`gender::annotate`).
+pub(crate) fn reconcile_sets(sets: &mut Vec<(ArtifactRef, Mentions)>) -> Result<Candidates, Error> {
     sets.sort_by(|a, b| a.0.sha256.cmp(&b.0.sha256));
     sets.dedup_by(|a, b| a.0 == b.0);
     let slices = sets.iter().filter(|(r, _)| r.schema_version == 2).count();
@@ -1204,7 +1209,7 @@ pub(crate) fn reconcile(mut sets: Vec<(ArtifactRef, Mentions)>) -> Result<Candid
     }
     let slice_mode = slices != 0;
     let mut groups: BTreeMap<GroupKey, Vec<(String, CandidateEvidence)>> = BTreeMap::new();
-    for (r, set) in &sets {
+    for (r, set) in sets.iter() {
         let mut ids = HashSet::new();
         for m in &set.mentions {
             if !ids.insert(&m.mention_id) {
@@ -1253,14 +1258,16 @@ pub(crate) fn reconcile(mut sets: Vec<(ArtifactRef, Mentions)>) -> Result<Candid
             candidate_id: group.candidate_id(),
             labels,
             evidence: entries.into_iter().map(|e| e.1).collect(),
+            gender: None,
         });
     }
     Ok(Candidates {
         schema_id: "whisperbook.cast_candidates".into(),
         schema_version: 1,
-        mention_sets: sets.into_iter().map(|s| s.0).collect(),
+        mention_sets: sets.iter().map(|s| s.0.clone()).collect(),
         base_cast: None,
         candidates,
+        storyteller_gender: None,
     })
 }
 fn reporting_patterns(name: &str) -> Vec<Regex> {

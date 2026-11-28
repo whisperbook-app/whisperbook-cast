@@ -2243,7 +2243,7 @@ fn an_unadvertised_artifact_version_is_a_failed_event_not_a_process_exit() {
         ),
         (
             "cast.describe",
-            json!({"cast_candidates":aref("whisperbook.cast_candidates",2,'f',10),"candidate_id":"c"}),
+            json!({"cast_candidates":aref("whisperbook.cast_candidates",3,'f',10),"candidate_id":"c"}),
             vec![],
             vec![],
         ),

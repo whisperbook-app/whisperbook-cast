@@ -618,10 +618,14 @@ fn validate_ref(r: &ArtifactRef) -> Result<(), Error> {
     }
     Ok(())
 }
-/// Version 2 exists only for the chapter-slice analysis outputs (feature cast.chapter_slice.v1).
+/// Version 2 exists only for the chapter-slice analysis outputs (feature cast.chapter_slice.v1)
+/// and for candidates with genders (feature cast.candidate_gender.v1).
 fn max_schema_version(schema_id: &str) -> u32 {
     match schema_id {
-        "whisperbook.segmentation" | "whisperbook.mentions" | "whisperbook.attribution" => 2,
+        "whisperbook.segmentation"
+        | "whisperbook.mentions"
+        | "whisperbook.attribution"
+        | "whisperbook.cast_candidates" => 2,
         _ => 1,
     }
 }
