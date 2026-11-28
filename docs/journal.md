@@ -106,3 +106,24 @@ Implementation release 1.7.0 adds `wb_cast_probe(request_json)` (Rust `probe::ru
 Implementation release 1.5.3 takes a file as verified only once its last change is two seconds old. A filesystem stamps a file's times from a clock that ticks, so a rewrite inside the tick of the last change would keep the same device, inode, length and times; a file read within two seconds of its last change is verified in full and not recorded. The Conductor and Voice apply the same rule. Outputs and the wire are unchanged.
 
 Implementation release 1.5.2 stops a process from re-verifying the same inputs on every call. A host's import calls `cast.segment` and `cast.mentions` once per chapter, each naming the whole reading book. Each call used to read, hash, parse and re-serialise for the canonical check the book's whole closure (on a 2,390-page PDF, 25 MB of reading book, 14.6 MB of raw book and the 10 MB source), then validate and index the book again. On the phone that was 97% of a chapter call's 2 s; the rules themselves were under 1.5% (whisperbook-speaker-model, phase 3). An artifact that this process verified completely, with its whole closure, is now taken as verified by a later invocation while its file is unchanged: same device, inode, length, modification and change times, checked with one `stat` per member. Each member must still be granted to the invocation at hand, and a changed or replaced file is read and verified in full. The validated, indexed reading book is kept as well, for two books per process within 512 MiB. Public reads (`read_json`, `read_closure`) still always re-verify. Outputs and the wire are unchanged.
+
+## 2026-11-28: speech tags with a pronoun (1.8.0)
+
+Implementation release 1.8.0 changes the answers of the three `en-speaker-ranker-v1` profiles (CPU, NPU, GPU) for quotes whose speech tag has a pronoun subject, which the rules cannot read: `“Rash,” she said`, `“The fact that I'm here indicates something,” I said`. The owner's listening of *The Chronicles of Amber* (first person, told by Corwin) found two faults. Corwin's "I said" lines were left unknown, so they played in the same voice as everyone else left unknown, and the model sometimes named the one spoken to (Random, Eric). Lines tagged "she said" were sometimes left unknown and played in a man's voice. The profiles, their pins, their thresholds and the wire are unchanged; other profiles' outputs are unchanged.
+
+Three rules, in `src/ranker/tags.rs`, applied to the runs the rules leave open (a run is the rules' run: consecutive dialogue spans of one block). A tag counts when it opens the narration within 12 bytes after the run, or closes the narration within 12 bytes before it, in the same block.
+
+- "I said" (and "said I", "I asked", "I replied softly", …): the run is the storyteller's, `speaker_kind` `narrator`, whatever the model names. In the narration, "I" is the one telling the story.
+- "she said" / "he said": a model answer whose candidate's gender (`cast.candidate_gender.v1`) is the other one is dropped. Candidates without a gender, such as those of version-1 inputs, are never dropped.
+- A run whose answered sentences all name one speaker gives that speaker to its other sentences, so one quote is not split between a speaker and unknown.
+
+Measured with whisperbook-speaker-model's recorded PDNC chains on the Mac (CPU path, rules first, then the model at 0.977; the decisions of a debug dump that now records each span's full softmax row, scored against PDNC's labels):
+
+| Book | Before: right / wrong / open | After | "I said" lines right |
+|---|---|---|---|
+| *Pride and Prejudice* (held out, third person) | 1,136 / 16 / 2,406 | 1,246 / 16 / 2,296 | none in the book |
+| *The Sign of the Four* (training, told by Watson) | 409 / 1 / 1,377 | 557 / 1 / 1,229 | 126 of 126 (43 before) |
+
+A fourth rule was tried and left out: when the model is unsure, take the best name of the tag's gender if it reaches 0.977 among those names. On *Pride and Prejudice* it gained 19 "she said" lines and lost 19. The scene's women share the probability, so the best one is a coin flip.
+
+On the owner's Amber book (the phone's own reading book and Cast inputs, replayed on the Mac; the host's answers matched the phone's NPU answers on 467 of 475 spans of chapter 3, the rest near the threshold), chapters 2 to 6 have 322 sentences tagged "I said". 294 were unknown, 23 named Corwin and 5 named Random or Eric; all 322 are now the storyteller's. Of 129 sentences tagged "she said", 36 name a woman (34 before) and none a man, before or after; of 211 tagged "he said", 39 name a man (31 before). The 93 "she said" sentences the model leaves unknown still play in the narrator's voice: an unknown decision carries no gender in the contract.

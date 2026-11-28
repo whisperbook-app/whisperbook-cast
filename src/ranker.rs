@@ -10,7 +10,11 @@
 //!   per (span, candidate), the rules' answer among them;
 //! - one ONNX Runtime call per scene (the fp32 graph, loaded from the app's own library);
 //! - the answer: the rules' candidate when the rules name a roster name, else the model's best
-//!   name when its probability reaches 0.977, else `unknown`.
+//!   name when its probability reaches 0.977, else `unknown`;
+//! - since 1.8.0, speech tags with a pronoun the rules cannot read (`tags`): a quote tagged
+//!   "I said" in the narration is the storyteller's (`narrator`); "she said" / "he said" drops a
+//!   name of the other gender; and the open sentences of a quote take the one speaker its
+//!   answered sentences were given.
 //!
 //! The model names a roster name; the decision names a Cast candidate: the one whose labels hold
 //! that name, else, for a titled name ("Mrs. Bennet"), the one whose labels hold the name without
@@ -35,6 +39,7 @@ pub(crate) mod gpu;
 pub mod htp;
 pub(crate) mod npu;
 pub(crate) mod scenes;
+pub(crate) mod tags;
 pub(crate) mod titles;
 pub(crate) mod tokenizer;
 
@@ -198,22 +203,29 @@ fn load(ctx: &ExecutionContext) -> Result<Loaded, Error> {
     Ok(Loaded { session, tokenizer })
 }
 
-/// One scene's answers: per kept span index, the best roster index and its probability.
-pub(crate) type Answers = HashMap<usize, (usize, f64)>;
+/// One scene's answers: per kept span index, the softmax over its row: one probability per kept
+/// roster name, then the model's "none of them".
+pub(crate) type Answers = HashMap<usize, Vec<f32>>;
 
-/// Softmax over one row of logits in f32, as torch computes it; returns the best roster index (the
-/// first of equal maxima) and its probability.
-fn best_name(row: &[f32], names: usize) -> (usize, f64) {
+/// Softmax over one row of logits in f32, as torch computes it.
+pub(crate) fn softmax(row: &[f32]) -> Vec<f32> {
     let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let exp: Vec<f32> = row.iter().map(|&x| (x - max).exp()).collect();
     let sum: f32 = exp.iter().sum();
+    exp.into_iter().map(|e| e / sum).collect()
+}
+
+/// The best roster index of a softmax row (the first of equal maxima; the last column, "none of
+/// them", never wins) and its probability, for the debug dump.
+#[cfg(debug_assertions)]
+fn best_name(probs: &[f32]) -> (usize, f64) {
     let mut best = 0;
-    for k in 1..names {
-        if exp[k] > exp[best] {
+    for k in 1..probs.len().saturating_sub(1) {
+        if probs[k] > probs[best] {
             best = k;
         }
     }
-    (best, f64::from(exp[best] / sum))
+    (best, f64::from(probs[best]))
 }
 
 /// The model's best roster name and its probability for each scene span that kept tokens.
@@ -245,7 +257,7 @@ fn score(loaded: &mut Loaded, scene: &Scene) -> Result<Answers, Error> {
         ));
     }
     for (row, &j) in x.kept.iter().enumerate() {
-        out.insert(j, best_name(&logits[row * (r + 1)..(row + 1) * (r + 1)], r));
+        out.insert(j, softmax(&logits[row * (r + 1)..(row + 1) * (r + 1)]));
     }
     Ok(out)
 }
@@ -413,6 +425,85 @@ fn own_names(
     scenes::chapter_names(labels.into_iter(), &text, mid)
 }
 
+/// What the ranker answers for each dialogue span the rules leave open (`tags::answers`): its runs
+/// are the rules' runs (consecutive dialogue spans of one block), each with the pronoun tag of the
+/// narration next to it in the same block, and each roster name has the gender of its candidate.
+#[allow(clippy::too_many_arguments)]
+fn tagged_answers<'a>(
+    seg: &'a Segmentation,
+    text_of: &HashMap<&str, &str>,
+    rules_open: &HashSet<&str>,
+    rows_of: &HashMap<String, Vec<f32>>,
+    roster: &[String],
+    scoped: &Candidates,
+    all: &Candidates,
+    threshold: f64,
+) -> HashMap<&'a str, tags::Answer> {
+    let gender_of: HashMap<&str, crate::gender::Gender> = all
+        .candidates
+        .iter()
+        .filter_map(|c| c.gender.map(|g| (c.candidate_id.as_str(), g)))
+        .collect();
+    let genders: Vec<Option<crate::gender::Gender>> = roster
+        .iter()
+        .map(|n| {
+            candidate_for(n, scoped, all)
+                .and_then(|(c, _)| gender_of.get(c.as_str()).copied())
+                .filter(|g| *g != crate::gender::Gender::Unknown)
+        })
+        .collect();
+    let text = |s: &crate::Span| {
+        text_of
+            .get(s.block_id.as_str())
+            .and_then(|t| t.get(s.range.start..s.range.end))
+    };
+    let spans = &seg.spans;
+    let mut runs = Vec::new();
+    let mut members: Vec<Vec<&str>> = Vec::new();
+    let mut i = 0;
+    while i < spans.len() {
+        if spans[i].kind != "dialogue" {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i + 1 < spans.len()
+            && spans[i + 1].kind == "dialogue"
+            && spans[i + 1].block_id == spans[start].block_id
+        {
+            i += 1;
+        }
+        let narration = |j: Option<usize>| {
+            j.and_then(|j| spans.get(j))
+                .filter(|n| n.kind == "narration" && n.block_id == spans[start].block_id)
+                .and_then(text)
+        };
+        let run = &spans[start..=i];
+        runs.push(tags::RunInput {
+            tag: tags::tag(narration(start.checked_sub(1)), narration(Some(i + 1))),
+            open: run.iter().all(|s| rules_open.contains(s.span_id.as_str())),
+            rows: run
+                .iter()
+                .map(|s| rows_of.get(&s.span_id).map(Vec::as_slice))
+                .collect(),
+        });
+        members.push(run.iter().map(|s| s.span_id.as_str()).collect());
+        i += 1;
+    }
+    let mut out = HashMap::new();
+    for (ids, choices) in members
+        .iter()
+        .zip(tags::answers(&runs, &genders, threshold))
+    {
+        for (id, c) in ids.iter().zip(choices) {
+            if let Some(c) = c {
+                out.insert(*id, c);
+            }
+        }
+    }
+    out
+}
+
 /// The Cast candidate for a roster name: by label, then for a titled name by its untitled form and
 /// its last word; among the chapter's candidates first, then the book's. Only a unique match counts.
 fn candidate_for(
@@ -451,7 +542,7 @@ fn debug_dump(
     chapter: &str,
     roster: &[String],
     scenes: &[Scene],
-    answers: &HashMap<String, (String, f64)>,
+    rows: &HashMap<String, Vec<f32>>,
 ) {
     let Ok(dir) = std::env::var("WB_RANKER_DEBUG_DUMP") else {
         return;
@@ -466,12 +557,17 @@ fn debug_dump(
                     .collect::<Vec<_>>()})
         })
         .collect();
-    let answers: serde_json::Map<String, Value> = answers
+    let answers: serde_json::Map<String, Value> = rows
         .iter()
-        .map(|(k, (n, p))| (k.clone(), json!([n, p])))
+        .map(|(k, row)| {
+            let (best, p) = best_name(row);
+            (k.clone(), json!([roster[best], p]))
+        })
         .collect();
-    let body =
-        json!({"chapter_id": chapter, "roster": roster, "scenes": scenes, "answers": answers});
+    let rows: serde_json::Map<String, Value> =
+        rows.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+    let body = json!({"chapter_id": chapter, "roster": roster, "scenes": scenes, "answers": answers,
+        "rows": rows});
     let _ = std::fs::write(
         std::path::Path::new(&dir).join(format!("{chapter}.json")),
         body.to_string(),
@@ -775,7 +871,7 @@ pub(crate) fn attribute(
     let scenes = scenes::scenes(&block_texts, &dialogue, &roster);
 
     // The model, for the spans the rules leave open.
-    let mut answers: HashMap<String, (String, f64)> = HashMap::new();
+    let mut rows_of: HashMap<String, Vec<f32>> = HashMap::new();
     let mut skipped_scenes = 0;
     if !roster.is_empty()
         && scenes
@@ -820,16 +916,13 @@ pub(crate) fn attribute(
             scored
         };
         for (scene, rows) in runnable.iter().zip(scored) {
-            for (j, (best, p)) in rows {
-                answers.insert(
-                    scene.spans[j].span_id.clone(),
-                    (scene.roster[best].clone(), p),
-                );
+            for (j, row) in rows {
+                rows_of.insert(scene.spans[j].span_id.clone(), row);
             }
         }
     }
     #[cfg(debug_assertions)]
-    debug_dump(&seg.chapter_id, &roster, &scenes, &answers);
+    debug_dump(&seg.chapter_id, &roster, &scenes, &rows_of);
     if skipped_scenes > 0 {
         observations.push(json!({"code":"ranker_scene_not_normalised","severity":"warning","message":format!("Abstained on {skipped_scenes} scene(s) whose text NFC normalisation might change; the tokenizer port has no NFC.")}));
     }
@@ -839,7 +932,32 @@ pub(crate) fn attribute(
         .iter()
         .map(|d| (d.span_id.as_str(), d.rules))
         .collect();
+    // Open for the tags: the rules named no candidate at all, on the roster or off it.
+    let rules_open: HashSet<&str> = seg
+        .spans
+        .iter()
+        .zip(&rule_decisions)
+        .filter(|(s, d)| {
+            d["speaker_kind"] != "candidate"
+                && rules_of
+                    .get(s.span_id.as_str())
+                    .is_some_and(|r| r.is_none())
+        })
+        .map(|(s, _)| s.span_id.as_str())
+        .collect();
+    let chosen = tagged_answers(
+        seg,
+        &text_of,
+        &rules_open,
+        &rows_of,
+        &roster,
+        scoped,
+        all,
+        threshold,
+    );
     let (mut by_model, mut unmapped) = (0, 0);
+    let mut by_tag: HashMap<tags::How, usize> = HashMap::new();
+    let mut storyteller = 0;
     let mut via: HashMap<&'static str, usize> = HashMap::new();
     let mut decisions = Vec::with_capacity(rule_decisions.len());
     for (s, rule) in seg.spans.iter().zip(rule_decisions) {
@@ -851,10 +969,19 @@ pub(crate) fn attribute(
             decisions.push(mapper.decision(rule)); // narration, or the rules' candidate stands
             continue;
         }
-        let model = answers.get(&s.span_id).filter(|(_, p)| *p >= threshold);
-        decisions.push(match model.and_then(|(name, _)| candidate_for(name, scoped, all)) {
+        let model = match chosen.get(s.span_id.as_str()) {
+            Some(tags::Answer::Narrator) => {
+                storyteller += 1;
+                decisions.push(json!({"span_id":s.span_id,"speaker_kind":"narrator","confidence":null,"alternatives":[],"evidence":[]}));
+                continue;
+            }
+            Some(tags::Answer::Name(k, how)) => Some((*k, *how)),
+            None => None,
+        };
+        decisions.push(match model.and_then(|(k, _)| candidate_for(&roster[k], scoped, all)) {
             Some((candidate, how)) => {
                 by_model += 1;
+                *by_tag.entry(model.unwrap().1).or_default() += 1;
                 *via.entry(how).or_default() += 1;
                 json!({"span_id":s.span_id,"speaker_kind":"candidate","candidate_id":candidate,"confidence":null,"alternatives":[],"evidence":[]})
             }
@@ -880,6 +1007,13 @@ pub(crate) fn attribute(
     }
     if by_model > 0 {
         observations.push(json!({"code":"ranker_model_answers","severity":"info","message":format!("The model named {by_model} speaker(s) the rules left open, mapped to candidates by label {}, by the name without its title {}, by surname {}.", via.get("label").unwrap_or(&0), via.get("untitled").unwrap_or(&0), via.get("surname").unwrap_or(&0))}));
+    }
+    let quoted = by_tag.get(&tags::How::Quote).copied().unwrap_or(0);
+    if quoted > 0 {
+        observations.push(json!({"code":"ranker_quote_answers","severity":"info","message":format!("Of those, {quoted} took the speaker of another sentence of the same quote.")}));
+    }
+    if storyteller > 0 {
+        observations.push(json!({"code":"ranker_storyteller_lines","severity":"info","message":format!("{storyteller} line(s) tagged \"I said\" in the narration are the storyteller's.")}));
     }
     if mapper.retitled > 0 {
         observations.push(json!({"code":"ranker_titled_rule_answers","severity":"info","message":format!("{} rule answer(s) moved to the titled candidate whose mention holds the rule's name (\"Mrs. Bennet\" around \"Bennet\").", mapper.retitled)}));

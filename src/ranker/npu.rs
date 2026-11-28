@@ -324,7 +324,7 @@ mod warm {
     use super::super::htp::{Bridge, BridgeError, Config, Kind};
     use super::super::scenes::{Scene, NFACTS};
     use super::super::{
-        best_name, encode, model_error, tokenizer::Tokenizer, Answers, MAX_TOKENS, THREADS,
+        encode, model_error, softmax, tokenizer::Tokenizer, Answers, MAX_TOKENS, THREADS,
     };
     use super::{model_refs, runtime, HTP_ARCH, QNN_BUILD};
     use crate::{Error, ExecutionContext};
@@ -518,7 +518,7 @@ mod warm {
                     ));
                 }
                 for (row, &j) in x.kept.iter().enumerate() {
-                    out[i].insert(j, best_name(&logits[row * (r + 1)..(row + 1) * (r + 1)], r));
+                    out[i].insert(j, softmax(&logits[row * (r + 1)..(row + 1) * (r + 1)]));
                 }
             }
             Ok(())

@@ -300,7 +300,7 @@ mod warm {
     use super::super::adreno::{Bridge, BridgeError, Config, Kind, Precision};
     use super::super::scenes::{Scene, NFACTS};
     use super::super::{
-        best_name, encode, model_error, tokenizer::Tokenizer, Answers, MAX_TOKENS, THREADS,
+        encode, model_error, softmax, tokenizer::Tokenizer, Answers, MAX_TOKENS, THREADS,
     };
     use super::{
         kernel_dir, kernels_kept, model_refs, padded, runtime, BUCKETS, HIDDEN, QNN_BUILD,
@@ -464,7 +464,7 @@ mod warm {
                     ));
                 }
                 for (row, &j) in x.kept.iter().enumerate() {
-                    out[i].insert(j, best_name(&logits[row * (r + 1)..(row + 1) * (r + 1)], r));
+                    out[i].insert(j, softmax(&logits[row * (r + 1)..(row + 1) * (r + 1)]));
                 }
             }
             Ok(out)
