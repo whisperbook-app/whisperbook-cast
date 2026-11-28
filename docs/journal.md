@@ -122,7 +122,13 @@ Measured with whisperbook-speaker-model's recorded PDNC chains on the Mac (CPU p
 | Book | Before: right / wrong / open | After | "I said" lines right |
 |---|---|---|---|
 | *Pride and Prejudice* (held out, third person) | 1,136 / 16 / 2,406 | 1,246 / 16 / 2,296 | none in the book |
+| *Hard Times* (held out) | 1,230 / 258 / 2,700 | 1,317 / 270 / 2,601 | none |
+| *Oliver Twist* (held out) | 1,743 / 20 / 3,962 | 1,794 / 21 / 3,910 | none |
+| *The Age of Innocence* (validation) | 800 / 45 / 1,577 | 843 / 52 / 1,527 | none |
 | *The Sign of the Four* (training, told by Watson) | 409 / 1 / 1,377 | 557 / 1 / 1,229 | 126 of 126 (43 before) |
+| *The Gambler* (training, told by Alexis Ivanovitch) | 740 / 0 / 905 | 860 / 0 / 785 | 124 of 124 (65 before) |
+
+In the third-person books only the veto and the one-speaker-per-quote rule act. On the four of them, 291 lines are gained and 20 lost, all 20 by the quote rule (12 in *Hard Times*, where the model is weakest, and 7 in *The Age of Innocence*): when one sentence of a quote is wrong, the rest of the quote now follows it.
 
 A fourth rule was tried and left out: when the model is unsure, take the best name of the tag's gender if it reaches 0.977 among those names. On *Pride and Prejudice* it gained 19 "she said" lines and lost 19. The scene's women share the probability, so the best one is a coin flip.
 

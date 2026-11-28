@@ -111,10 +111,9 @@ fn best(row: &[f32]) -> Option<(usize, f64)> {
 /// whose answered sentences all name one speaker gives that speaker to its other sentences. Runs
 /// the rules answered get `None` throughout.
 ///
-/// Measured against PDNC's labels (rules first, then the model at 0.977, CPU path): on *Pride and
-/// Prejudice*, a held-out novel, 1,136 right and 16 wrong of 3,558 lines become 1,246 and 16; on
-/// *The Sign of the Four* (told by Watson, a training novel), 409 and 1 become 557 and 1, all
-/// 126 "I said" lines among them. Taking the best name of the tag's gender when the model is
+/// Measured against PDNC's labels (rules first, then the model at 0.977, CPU path; the table is in
+/// docs/journal.md): on four third-person novels, 291 lines gained and 20 lost (all by the quote
+/// rule); on the two first-person ones, every "I said" line (250) is the storyteller's. Taking the best name of the tag's gender when the model is
 /// unsure was tried and left out: on *Pride and Prejudice* it gained 19 lines and lost 19.
 pub(crate) fn answers(
     runs: &[RunInput<'_>],
