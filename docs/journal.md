@@ -198,4 +198,20 @@ Two changes, both in `src/ranker.rs`:
 
 A new observation `ranker_titled_description_answers` counts the lines the title rule moved; `ranker_description_answers` now counts only those that stayed with the description candidate.
 
-Numbers, the title rule's precision on the 8 PDNC books and Amber, and the byte-identity check against 1.9.0 are pending (the next task of the plan).
+Measured with the same recorded PDNC chains and the same scripts as 1.9.0 (a debug build of 1.10.0 at 3cc9066, CPU path; rune-whisperbook, `integration/unnamed-speakers/unnamed_check.py`, `run`, `amber-run` and `suggest`). Lines are scored against PDNC's labels. A name is judged as `eval/phase1_check.py` judges it (bare surnames included). A suggestion is the vote rule above, applied to the decisions' `alternatives`.
+
+- **Byte-identity against the 1.9.0 run, span by span, over the 8 books (48,378 + 1,248 + 26 decisions).**
+  - 48,378 decisions are identical. 1,248 differ only in `alternatives`, on a description candidate's line. 26 are the title rule (a description candidate's line moved to a name candidate). No other decision differs.
+  - Every book's mention sets and candidates are byte-identical to 1.9.0's. *Pride and Prejudice* (no description candidates) has 6,876 decisions, all identical.
+  - 3 description lines keep `alternatives: []` since the model's best name maps to no candidate.
+- **The title rule: 26 of 26 right.** All 26 lines are in *Oliver Twist*, on one candidate ("the doctor" to the name candidate of that doctor). No other book and not Amber has one. The 26 lines were description answers that PDNC's aliases call wrong (alias gaps) in 1.9.0; they are now right.
+- **Right lines lost: 0** in all 8 books, against 1.9.0 and against 1.8.0, under both judges. The right lines on name candidates go from 1,686 to 1,712 in *Oliver Twist* (the 26 title-rule lines) and stay as they were in the other 7 books.
+- **The suggestion (the vote rule).** Of 226 description candidates that answer at least one line, 39 get a suggestion, covering 252 decisions. By labelled line, the suggestion is right on 201 and wrong on 51: precision 0.798. It was measured at 0.817 on the 1.9.0 dump's model answers, whose 278 lines included the 26 title-rule lines (227 right).
+  - The 201 right lines are split-voice lines that a confirmed suggestion would move to the speaker's own voice. They are 201 of the 880 split-voice lines that stay with a description.
+  - Of the 51 wrong lines, 15 belong to a speaker with no name candidate in the chapter, so a wrong confirm would take a line from the description voice that was correct (12 in *Oliver Twist*, 3 in *The Man Who Was Thursday*). The other 36 belong to a different named person.
+  - By book (candidates with a suggestion of those with answers; right / wrong lines): *Hard Times* 4 of 16, 8 / 18; *Oliver Twist* 30 of 146, 180 / 23 (0.887); *The Age of Innocence* 1 of 12, 0 / 4; *The Gambler* 2 of 11, 7 / 0; *The Man Who Was Thursday* 2 of 21, 6 / 6; *The Sign of the Four*, *The Invisible Man* and *Pride and Prejudice* none.
+  - The suggestion has no bar. It stays above the plan's 0.75 floor.
+- **Description answers.** 1,241 labelled lines stay with a description candidate (1,267 minus the 26 title-rule lines); real-error precision is 0.998 at the tag level, and 0.952 at the voice level ((1,241 − 59) / 1,241; 1.9.0 had 0.953 over 1,267). The 2 real errors and 57 wrong-voice lines are unchanged.
+- **Amber (chapters 2 to 6).** 2 of 3,644 decisions differ from 1.9.0, in `alternatives` only. Two description candidates have a line, and neither gets a suggestion: `man` has one vote (the model's best name, Random, at 0.88), `woman` none at 0.5 or more (Lady Moire, 0.44). The other 33 description candidates of those chapters have no line. No title-rule line.
+
+The gate holds: the title rule is at 1.00 (bar 0.95), the suggestion at 0.798 (floor 0.75), and no right line is lost.
