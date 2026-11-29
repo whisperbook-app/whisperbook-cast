@@ -166,12 +166,13 @@ Measured with whisperbook-speaker-model's recorded PDNC chains on the Mac (CPU p
 | *The Man Who Was Thursday* | 1,064 / 109 / 1,181 | 1,143 / 157 / 1,054 | 127 | 79 | 30 | 0 |
 
 - **Only open lines change.** Every decision that changed went from `unknown` to a description candidate (1,331 spans, 1,321 of them labelled). No right line is lost in any book. The debug dumps (scenes, model rows, model answers) are identical between the two builds.
-- **Real errors are rare.** PDNC's aliases accept 396 of the 1,321 answers. The other 925 were read one by one, grouped by description and PDNC speaker:
+- **Real errors are rare.** PDNC's aliases accept 396 of the 1,321 answers. The other 925 were read by group, not line by line: one group per pair of description and PDNC speaker, which shares one verdict.
   - 923 are alias gaps: the tag does describe the speaker, but PDNC lists that person by name only. In *Oliver Twist*, for example, the doctor is Mr. Losberne.
   - 2 are real errors. One key is the first half of a hyphenated compound. On the other line, PDNC names a different speaker from the one the tag describes.
-  - Real-error precision: 0.998.
+  - Real-error precision, at the tag level: 0.998.
+  - Voice-level precision: 0.955. A description candidate that covers several people still gives them one voice. On 57 lines, the speaker is not the candidate's most frequent speaker in its chapter (54 in *Oliver Twist*, 3 in *The Man Who Was Thursday*). Counting these 57 lines and the 2 real errors as wrong gives (1,321 − 59) / 1,321.
 - **Most answers are split voices.** In 912 of the 1,321 answers, the speaker is a named person on the chapter's roster, so the line plays in the description's voice rather than the person's. 776 of these are in *Oliver Twist* (Mr. Losberne, Nancy, Mr. Brownlow, Mrs. Bedwin).
-- **One description can cover several people.** 14 description candidates (13 in *Oliver Twist*, one in *The Man Who Was Thursday*) answer for two or more PDNC speakers in one chapter, on 169 lines. These are mostly `man` (7 of them), `gentleman` and `old gentleman`. For example, one chapter's `old gentleman` is both Mr. Brownlow and Fagin.
+- **One description can cover several people.** 14 description candidates (13 in *Oliver Twist*, one in *The Man Who Was Thursday*) answer for two or more PDNC speakers in one chapter, on 169 lines (the 57 wrong-voice lines above are among them). These are mostly `man` (7 of them), `gentleman` and `old gentleman`. For example, one chapter's `old gentleman` is both Mr. Brownlow and Fagin.
 - **A capitalised title can become a description.** In *The Invisible Man*, the title "the Invisible Man" gives the description `man` (25 lines).
 - **Candidates per chapter grow little.** In *Pride and Prejudice* they go from a mean of 48.7 to 51.7 (maximum 84 to 89). That is 179 description candidates over 60 chapters, at most 9 in one chapter. The highest count in one chapter is 27, in *Oliver Twist*.
 
