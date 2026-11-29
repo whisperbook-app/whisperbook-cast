@@ -133,3 +133,23 @@ In the third-person books only the veto and the one-speaker-per-quote rule act. 
 A fourth rule was tried and left out: when the model is unsure, take the best name of the tag's gender if it reaches 0.977 among those names. On *Pride and Prejudice* it gained 19 "she said" lines and lost 19. The scene's women share the probability, so the best one is a coin flip.
 
 On the owner's Amber book (the phone's own reading book and Cast inputs, replayed on the Mac; the host's answers matched the phone's NPU answers on 467 of 475 spans of chapter 3, the rest near the threshold), chapters 2 to 6 have 322 sentences tagged "I said". 294 were unknown, 23 named Corwin and 5 named Random or Eric; all 322 are now the storyteller's. Of 129 sentences tagged "she said", 36 name a woman (34 before) and none a man, before or after; of 211 tagged "he said", 39 name a man (31 before). The 93 "she said" sentences the model leaves unknown still play in the narrator's voice: an unknown decision carries no gender in the contract.
+
+## 2026-11-29: unnamed speakers, the description tag (1.9.0)
+
+Implementation release 1.9.0 lets the three `en-speaker-ranker-v1` profiles (CPU, NPU, GPU) give a line to someone the book never names: `“Lie still,” said the nurse`. Whole-book mode proposed capitalised names only, so a nurse, a stranger or an old woman had no candidate, and every line of theirs was `unknown` (on PDNC, 683 labelled lines have a speaker listed only by description; whisperbook-speaker-model, `integration/unnamed-speakers/`). The profiles, their pins, their thresholds, v3's scenes and the wire are unchanged; other profiles' outputs are unchanged.
+
+Under the ranker profiles only, `cast.mentions` also emits a `description` mention for each determiner and role noun of the narration ("a nurse", "the old woman"; `src/descriptions.rs`), and `cast.reconcile` groups those of equal lowercased text in one chapter into a description candidate, labelled by its key (`nurse`, `old woman`). The rules, the roster and the model never see these candidates: v3 was trained on names, and "nurse" next to the name "Nurse" would make a name ambiguous.
+
+One rule, in `src/ranker/tags.rs`, reads them. A description tag is a reporting clause whose subject is a description: "said the nurse", "the nurse said", "the nurse said softly", "the old woman cried". It counts where a pronoun tag counts, with the same speech verbs: it opens the narration within 12 bytes after the quote, or closes the narration within 12 bytes before it, in the same block. Before a quote, "said the nurse" counts only as the whole narration between two quotes: in "She asked the nurse, “…”" the nurse is the one spoken to. A possessive ("said the doctor's wife") names no one, and after a quote a capitalised "The nurse said nothing." opens a new sentence, as "She" does for the pronoun tags. The tag gives the quote to the chapter's description candidate of the same key, compared with runs of whitespace made one space, since PDF text keeps "old  woman". The candidate must have a description mention in the chapter's own mention set; without one, the line stays as it was.
+
+The order, for each sentence of a quote the rules leave open:
+
+1. The rules' answer.
+2. "I said": the storyteller.
+3. The model's best name at the profile's threshold, after the "she said" / "he said" veto, and the one speaker the quote's other sentences were given.
+4. The description tag.
+5. `unknown`.
+
+So the tag answers only lines that 1.8.0 left unknown. It never overrides a sure model: on a line tagged "said the old lady" where the model names Mrs. Bedwin at 0.99, Mrs. Bedwin keeps it. A pronoun veto never drops a description answer, since the tag names the person. The decision carries the tag's description as its evidence; an observation, `ranker_description_answers`, counts these lines.
+
+Measured numbers: see Task 4.

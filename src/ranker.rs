@@ -14,7 +14,9 @@
 //! - since 1.8.0, speech tags with a pronoun the rules cannot read (`tags`): a quote tagged
 //!   "I said" in the narration is the storyteller's (`narrator`); "she said" / "he said" drops a
 //!   name of the other gender; and the open sentences of a quote take the one speaker its
-//!   answered sentences were given.
+//!   answered sentences were given;
+//! - since 1.9.0, a quote tagged with a description ("said the nurse") that the model leaves open
+//!   goes to the chapter's description candidate of that key, whom the roster cannot name.
 //!
 //! The model names a roster name; the decision names a Cast candidate: the one whose labels hold
 //! that name, else, for a titled name ("Mrs. Bennet"), the one whose labels hold the name without
@@ -425,9 +427,68 @@ fn own_names(
     scenes::chapter_names(labels.into_iter(), &text, mid)
 }
 
+/// A description tag ("said the nurse") that names one of the chapter's description candidates:
+/// the candidate, and where the tag's description is.
+struct Described {
+    candidate_id: String,
+    block_id: String,
+    range: crate::Range,
+}
+
+/// The decision of a line its description tag gives to a description candidate.
+fn described_decision(span_id: &str, d: &Described) -> Value {
+    json!({"span_id":span_id,"speaker_kind":"candidate","candidate_id":d.candidate_id,"confidence":null,"alternatives":[],"evidence":[{"block_id":d.block_id,"range":d.range}]})
+}
+
+/// The chapter's description candidates, by key with its whitespace made single: those of the
+/// whole cast (`cast`, which the whole-book engines otherwise never see) whose evidence is a
+/// description mention of the chapter's own mention set. A key that two of them share ("old
+/// woman" and the PDF's "old  woman") names neither.
+fn chapter_descriptions(
+    cast: &Candidates,
+    chapter_set: Option<(&ArtifactRef, &Mentions)>,
+) -> HashMap<String, String> {
+    let Some((r, set)) = chapter_set else {
+        return HashMap::new();
+    };
+    let described: HashSet<&str> = set
+        .mentions
+        .iter()
+        .filter(|m| m.kind == "description")
+        .map(|m| m.mention_id.as_str())
+        .collect();
+    let mut found: HashMap<String, Vec<&str>> = HashMap::new();
+    for c in &cast.candidates {
+        let ours = c
+            .evidence
+            .iter()
+            .any(|e| e.mentions == *r && described.contains(e.mention_id.as_str()));
+        if !ours {
+            continue;
+        }
+        let keys: HashSet<String> = c
+            .labels
+            .iter()
+            .map(|l| crate::descriptions::normal(l))
+            .collect();
+        for k in keys {
+            found.entry(k).or_default().push(c.candidate_id.as_str());
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|(k, ids)| match ids[..] {
+            [id] => Some((k, id.to_string())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// What the ranker answers for each dialogue span the rules leave open (`tags::answers`): its runs
 /// are the rules' runs (consecutive dialogue spans of one block), each with the pronoun tag of the
-/// narration next to it in the same block, and each roster name has the gender of its candidate.
+/// narration next to it in the same block and the description candidate its description tag names
+/// (`descriptions`, from `chapter_descriptions`), and each roster name has the gender of its
+/// candidate. A `tags::Answer::Description` indexes the returned list.
 #[allow(clippy::too_many_arguments)]
 fn tagged_answers<'a>(
     seg: &'a Segmentation,
@@ -437,8 +498,9 @@ fn tagged_answers<'a>(
     roster: &[String],
     scoped: &Candidates,
     all: &Candidates,
+    descriptions: &HashMap<String, String>,
     threshold: f64,
-) -> HashMap<&'a str, tags::Answer> {
+) -> (HashMap<&'a str, tags::Answer>, Vec<Described>) {
     let gender_of: HashMap<&str, crate::gender::Gender> = all
         .candidates
         .iter()
@@ -460,6 +522,7 @@ fn tagged_answers<'a>(
     let spans = &seg.spans;
     let mut runs = Vec::new();
     let mut members: Vec<Vec<&str>> = Vec::new();
+    let mut described: Vec<Described> = Vec::new();
     let mut i = 0;
     while i < spans.len() {
         if spans[i].kind != "dialogue" {
@@ -476,11 +539,28 @@ fn tagged_answers<'a>(
         let narration = |j: Option<usize>| {
             j.and_then(|j| spans.get(j))
                 .filter(|n| n.kind == "narration" && n.block_id == spans[start].block_id)
-                .and_then(text)
         };
+        let (before, after) = (narration(start.checked_sub(1)), narration(Some(i + 1)));
+        let (preceding, following) = (before.and_then(text), after.and_then(text));
+        let description = tags::description_tag(preceding, following)
+            .and_then(|key| descriptions.get(&crate::descriptions::normal(&key)))
+            .and_then(|id| {
+                let (is_after, r) = tags::description_subject(preceding, following)?;
+                let n = if is_after { after? } else { before? };
+                described.push(Described {
+                    candidate_id: id.clone(),
+                    block_id: n.block_id.clone(),
+                    range: crate::Range {
+                        start: n.range.start + r.start,
+                        end: n.range.start + r.end,
+                    },
+                });
+                Some(described.len() - 1)
+            });
         let run = &spans[start..=i];
         runs.push(tags::RunInput {
-            tag: tags::tag(narration(start.checked_sub(1)), narration(Some(i + 1))),
+            tag: tags::tag(preceding, following),
+            description,
             open: run.iter().all(|s| rules_open.contains(s.span_id.as_str())),
             rows: run
                 .iter()
@@ -501,7 +581,7 @@ fn tagged_answers<'a>(
             }
         }
     }
-    out
+    (out, described)
 }
 
 /// The Cast candidate for a roster name: by label, then for a titled name by its untitled form and
@@ -674,6 +754,7 @@ pub(crate) fn attribute(
     seg: &Segmentation,
     all: &Candidates,
     scoped: &Candidates,
+    whole_cast: &Candidates,
     sets: &HashMap<ArtifactRef, Arc<Mentions>>,
     profile_id: &str,
 ) -> Result<Proposal, Error> {
@@ -732,6 +813,11 @@ pub(crate) fn attribute(
             of_mention.insert((ev.mentions.sha256.clone(), ev.mention_id.clone()), c);
         }
     }
+    let chapter_set = all
+        .mention_sets
+        .iter()
+        .filter_map(|r| sets.get(r).map(|m| (r, m.as_ref())))
+        .find(|(_, m)| m.reading_book == *reading && m.chapter_id == seg.chapter_id);
     let mut mapper = Mapper {
         all,
         scoped,
@@ -741,11 +827,7 @@ pub(crate) fn attribute(
             .map(|c| c.candidate_id.as_str())
             .collect(),
         of_mention,
-        chapter_set: all
-            .mention_sets
-            .iter()
-            .filter_map(|r| sets.get(r).map(|m| (r, m.as_ref())))
-            .find(|(_, m)| m.reading_book == *reading && m.chapter_id == seg.chapter_id),
+        chapter_set,
         default_labels: default_all
             .candidates
             .iter()
@@ -945,7 +1027,7 @@ pub(crate) fn attribute(
         })
         .map(|(s, _)| s.span_id.as_str())
         .collect();
-    let chosen = tagged_answers(
+    let (chosen, described) = tagged_answers(
         seg,
         &text_of,
         &rules_open,
@@ -953,11 +1035,13 @@ pub(crate) fn attribute(
         &roster,
         scoped,
         all,
+        &chapter_descriptions(whole_cast, chapter_set),
         threshold,
     );
     let (mut by_model, mut unmapped) = (0, 0);
     let mut by_tag: HashMap<tags::How, usize> = HashMap::new();
     let mut storyteller = 0;
+    let mut by_description = 0;
     let mut via: HashMap<&'static str, usize> = HashMap::new();
     let mut decisions = Vec::with_capacity(rule_decisions.len());
     for (s, rule) in seg.spans.iter().zip(rule_decisions) {
@@ -973,6 +1057,11 @@ pub(crate) fn attribute(
             Some(tags::Answer::Narrator) => {
                 storyteller += 1;
                 decisions.push(json!({"span_id":s.span_id,"speaker_kind":"narrator","confidence":null,"alternatives":[],"evidence":[]}));
+                continue;
+            }
+            Some(tags::Answer::Description(d)) => {
+                by_description += 1;
+                decisions.push(described_decision(&s.span_id, &described[*d]));
                 continue;
             }
             Some(tags::Answer::Name(k, how)) => Some((*k, *how)),
@@ -1015,6 +1104,9 @@ pub(crate) fn attribute(
     if storyteller > 0 {
         observations.push(json!({"code":"ranker_storyteller_lines","severity":"info","message":format!("{storyteller} line(s) tagged \"I said\" in the narration are the storyteller's.")}));
     }
+    if by_description > 0 {
+        observations.push(json!({"code":"ranker_description_answers","severity":"info","message":format!("{by_description} line(s) tagged with a description (\"said the nurse\") went to the chapter's description candidate.")}));
+    }
     if mapper.retitled > 0 {
         observations.push(json!({"code":"ranker_titled_rule_answers","severity":"info","message":format!("{} rule answer(s) moved to the titled candidate whose mention holds the rule's name (\"Mrs. Bennet\" around \"Bennet\").", mapper.retitled)}));
     }
@@ -1025,4 +1117,172 @@ pub(crate) fn attribute(
         decisions,
         observations,
     })
+}
+
+#[cfg(test)]
+mod description_tests {
+    use super::*;
+    use crate::{Candidate, CandidateEvidence, Mention, Range, Span};
+
+    fn artifact(sha: &str) -> ArtifactRef {
+        ArtifactRef {
+            schema_id: "whisperbook.cast_mentions".into(),
+            schema_version: 1,
+            sha256: sha.into(),
+            media_type: "application/json".into(),
+            byte_length: 1,
+        }
+    }
+
+    /// One block: a quote, then its narration.
+    struct Chapter {
+        text: String,
+        seg: Segmentation,
+        set: ArtifactRef,
+        mentions: Mentions,
+        cast: Candidates,
+    }
+
+    /// The chapter `“Lie still,”<narration>`, whose mention set holds the name "Mrs. Bedwin"
+    /// and each of `described` as a description of this chapter (`true`) or of another one.
+    fn chapter(narration: &str, described: &[(&str, bool)]) -> Chapter {
+        let quote = "“Lie still,”";
+        let text = format!("{quote}{narration}");
+        let span = |id: &str, start, end, kind: &str| Span {
+            span_id: id.into(),
+            block_id: "b1".into(),
+            range: Range { start, end },
+            kind: kind.into(),
+        };
+        let seg = Segmentation {
+            schema_id: "whisperbook.segmentation".into(),
+            schema_version: 1,
+            reading_book: artifact("reading"),
+            chapter_id: "ch1".into(),
+            spans: vec![
+                span("d1", 0, quote.len(), "dialogue"),
+                span("n1", quote.len(), text.len(), "narration"),
+            ],
+        };
+        let (set, other) = (artifact("set-ch1"), artifact("set-ch2"));
+        let mention = |id: &str, kind: &str| Mention {
+            mention_id: id.into(),
+            block_id: "b1".into(),
+            range: Range { start: 0, end: 1 },
+            text: id.into(),
+            kind: kind.into(),
+        };
+        let mut mentions = vec![mention("m-bedwin", "name")];
+        let evidence = |set: &ArtifactRef, id: &str| CandidateEvidence {
+            mentions: set.clone(),
+            mention_id: id.into(),
+        };
+        let mut candidates = vec![Candidate {
+            candidate_id: "c-bedwin".into(),
+            labels: vec!["Mrs. Bedwin".into()],
+            evidence: vec![evidence(&set, "m-bedwin")],
+            gender: None,
+        }];
+        for (k, (label, here)) in described.iter().enumerate() {
+            let id = format!("m-desc-{k}");
+            if *here {
+                mentions.push(mention(&id, "description"));
+            }
+            candidates.push(Candidate {
+                candidate_id: format!("c-{label}"),
+                labels: vec![label.to_string()],
+                evidence: vec![evidence(if *here { &set } else { &other }, &id)],
+                gender: None,
+            });
+        }
+        Chapter {
+            text,
+            seg,
+            mentions: Mentions {
+                schema_id: "whisperbook.cast_mentions".into(),
+                schema_version: 1,
+                reading_book: artifact("reading"),
+                segmentation: artifact("seg"),
+                chapter_id: "ch1".into(),
+                mentions,
+            },
+            cast: Candidates {
+                schema_id: "whisperbook.cast_candidates".into(),
+                schema_version: 1,
+                mention_sets: vec![set.clone(), other],
+                base_cast: None,
+                candidates,
+                storyteller_gender: None,
+            },
+            set,
+        }
+    }
+
+    /// What the ranker gives the quote when the model's row over the roster ["Mrs. Bedwin"] is
+    /// `p`, then "none of them": a decision built as `attribute` builds it, or `None` when the
+    /// ranker gives nothing and the rules' own decision (`unknown`) stands.
+    fn decide(c: &Chapter, p: f32) -> Option<Value> {
+        let text_of: HashMap<&str, &str> = [("b1", c.text.as_str())].into();
+        let open: HashSet<&str> = ["d1"].into();
+        let rows: HashMap<String, Vec<f32>> = [("d1".to_string(), vec![p, 1.0 - p])].into();
+        let roster = vec!["Mrs. Bedwin".to_string()];
+        let names = crate::Candidates {
+            candidates: c.cast.candidates[..1].to_vec(),
+            ..c.cast.clone()
+        };
+        let descriptions = chapter_descriptions(&c.cast, Some((&c.set, &c.mentions)));
+        let (chosen, described) = tagged_answers(
+            &c.seg,
+            &text_of,
+            &open,
+            &rows,
+            &roster,
+            &names,
+            &names,
+            &descriptions,
+            THRESHOLD,
+        );
+        match chosen.get("d1")? {
+            tags::Answer::Description(d) => Some(described_decision("d1", &described[*d])),
+            tags::Answer::Name(k, _) => candidate_for(&roster[*k], &names, &names).map(|(id, _)| {
+                json!({"span_id":"d1","speaker_kind":"candidate","candidate_id":id,"confidence":null,"alternatives":[],"evidence":[]})
+            }),
+            tags::Answer::Narrator => Some(json!({"speaker_kind":"narrator"})),
+        }
+    }
+
+    #[test]
+    fn description_tag_never_overrides_a_sure_model() {
+        let c = chapter(" said the old lady.", &[("old lady", true)]);
+        assert_eq!(decide(&c, 0.99).unwrap()["candidate_id"], "c-bedwin");
+    }
+
+    #[test]
+    fn description_tag_answers_open_line() {
+        let c = chapter(" said the nurse.", &[("nurse", true)]);
+        let at = c.text.rfind("nurse").unwrap();
+        assert_eq!(
+            decide(&c, 0.60),
+            Some(
+                json!({"span_id":"d1","speaker_kind":"candidate","candidate_id":"c-nurse",
+                "confidence":null,"alternatives":[],
+                "evidence":[{"block_id":"b1","range":{"start":at,"end":at + "nurse".len()}}]})
+            )
+        );
+    }
+
+    #[test]
+    fn description_tag_without_candidate() {
+        // A `nurse` candidate of another chapter is not this chapter's.
+        let c = chapter(" said the nurse.", &[("doctor", true), ("nurse", false)]);
+        assert_eq!(decide(&c, 0.60), None);
+    }
+
+    #[test]
+    fn description_keys_ignore_pdf_whitespace() {
+        let c = chapter(" said the old  woman.", &[("old woman", true)]);
+        assert_eq!(decide(&c, 0.60).unwrap()["candidate_id"], "c-old woman");
+        let c = chapter(" said the old woman.", &[("old  woman", true)]);
+        assert_eq!(decide(&c, 0.60).unwrap()["candidate_id"], "c-old  woman");
+    }
 }

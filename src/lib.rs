@@ -1185,13 +1185,12 @@ fn run_with_inputs(
             }
             // Whole-book engines name speakers by name: a description candidate ("nurse") would
             // make the rules' "Nurse said" ambiguous, and the ranker's roster maps names to
-            // candidates by label. Every engine sees the candidates it saw before descriptions.
-            let candidates = if slice {
-                candidates
-            } else {
-                name_candidates(&candidates, &sets)
-            };
-            let scoped = chapter_candidates(&candidates, &sets, &p.reading_book, &seg.chapter_id);
+            // candidates by label. Every engine sees the candidates it saw before descriptions;
+            // only the ranker's description tag ("said the nurse") reads the whole cast.
+            let named = (!slice).then(|| name_candidates(&candidates, &sets));
+            let whole_cast = &candidates;
+            let candidates = named.as_ref().unwrap_or(&candidates);
+            let scoped = chapter_candidates(candidates, &sets, &p.reading_book, &seg.chapter_id);
             let mut decisions = if ranker {
                 if slice {
                     return Err(Error::new(
@@ -1205,8 +1204,9 @@ fn run_with_inputs(
                     &book,
                     &p.reading_book,
                     &seg,
-                    &candidates,
+                    candidates,
                     &scoped,
+                    whole_cast,
                     &sets,
                     &req.execution_profile.profile_id,
                 )?;

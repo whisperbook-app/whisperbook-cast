@@ -75,21 +75,41 @@ pub(crate) static ROLE_NOUNS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
         .collect()
 });
 
+const DETERMINER: &str = r"\b(?:the|a|an|this|that)\s+";
+const MODIFIERS: &str = r"(?:[a-z][\w-]*,?\s+){0,2}";
+
+/// [`ROLE_NOUNS`] as one alternation, longest first, so no noun is cut short by a shorter one it
+/// starts with.
+fn nouns() -> String {
+    let mut nouns: Vec<&str> = ROLE_NOUNS.clone();
+    nouns.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    let nouns: Vec<String> = nouns.iter().map(|n| regex::escape(n)).collect();
+    nouns.join("|")
+}
+
 /// A determiner, at most two modifier words (a comma may follow each), then a role noun, with
 /// any run of whitespace between words: PDF text often has two spaces.
 fn pattern() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        let mut nouns: Vec<&str> = ROLE_NOUNS.clone();
-        // Longest first, so no noun is cut short by a shorter one it starts with.
-        nouns.sort_by_key(|n| std::cmp::Reverse(n.len()));
-        let nouns: Vec<String> = nouns.iter().map(|n| regex::escape(n)).collect();
         Regex::new(&format!(
-            r"(?i)\b(?:the|a|an|this|that)\s+(?P<mods>(?:[a-z][\w-]*,?\s+){{0,2}})(?P<noun>{})\b",
-            nouns.join("|")
+            r"(?i){DETERMINER}(?P<mods>{MODIFIERS})(?P<noun>{})\b",
+            nouns()
         ))
         .unwrap()
     })
+}
+
+/// The same description as a group without captures, for a larger pattern (a speech tag's
+/// subject, `ranker::tags`).
+pub(crate) fn phrase() -> &'static str {
+    static P: OnceLock<String> = OnceLock::new();
+    P.get_or_init(|| format!(r"(?i:{DETERMINER}{MODIFIERS}(?:{})\b)", nouns()))
+}
+
+/// A key with each run of whitespace made one space: the PDF's "old  woman" is "old woman".
+pub(crate) fn normal(key: &str) -> String {
+    key.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Each description in `block_text` outside the `dialogue` ranges, as the byte range of its key
@@ -141,8 +161,7 @@ pub(crate) fn find(block_text: &str, dialogue: &[Range]) -> Vec<(Range, String)>
 
 /// The key of the first description in `phrase` ("the old woman" -> "old woman", "A nurse" ->
 /// "nurse"), as [`find`] gives it; `None` when the phrase holds none. For a speech tag's subject
-/// ("said the nurse"), which no rule reads yet.
-#[cfg_attr(not(test), allow(dead_code))]
+/// ("said the nurse", `ranker::tags`).
 pub(crate) fn key(phrase: &str) -> Option<String> {
     find(phrase, &[]).into_iter().next().map(|(_, k)| k)
 }

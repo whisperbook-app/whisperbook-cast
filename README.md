@@ -1,6 +1,6 @@
 # whisperbook-cast
 
-An independent Rust processor (release 1.8.0) that proposes, from source evidence, who speaks each line of an English or French book; results are proposals for the host to review, never accepted identities.
+An independent Rust processor (release 1.9.0) that proposes, from source evidence, who speaks each line of an English or French book; results are proposals for the host to review, never accepted identities.
 
 ```mermaid
 flowchart LR
