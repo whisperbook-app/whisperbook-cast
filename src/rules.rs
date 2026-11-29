@@ -994,7 +994,7 @@ fn stopped(t: &str) -> bool {
     )
 }
 pub(crate) fn mentions(book: &ReadingBook, seg: &Segmentation) -> Result<Vec<Mention>, Error> {
-    mentions_indexed(book, &BookIndex::new(book), seg, Mode::Book)
+    mentions_indexed(book, &BookIndex::new(book), seg, Mode::Book, false)
 }
 /// `mentions_indexed` over a book that has no index yet.
 #[cfg(test)]
@@ -1003,15 +1003,19 @@ pub(crate) fn mentions_in(
     seg: &Segmentation,
     mode: Mode,
 ) -> Result<Vec<Mention>, Error> {
-    mentions_indexed(book, &BookIndex::new(book), seg, mode)
+    mentions_indexed(book, &BookIndex::new(book), seg, mode, false)
 }
 /// The one mention path of both modes. Whole-book mode proposes every capitalised run
-/// that holds no stopword; slice mode proposes the names of `slice_names`.
+/// that holds no stopword; slice mode proposes the names of `slice_names`. With
+/// `descriptions` (the English speaker-ranker profiles), whole-book mode also proposes the
+/// narration's descriptions of unnamed people (`descriptions::find`); every other profile
+/// keeps its mention sets byte for byte.
 pub(crate) fn mentions_indexed(
     book: &ReadingBook,
     index: &BookIndex,
     seg: &Segmentation,
     mode: Mode,
+    descriptions: bool,
 ) -> Result<Vec<Mention>, Error> {
     let names = Regex::new(name_pattern()).unwrap();
     let pronouns =
@@ -1037,10 +1041,18 @@ pub(crate) fn mentions_indexed(
     for (block, r) in &slice_names {
         named.entry(block.as_str()).or_default().push(r);
     }
+    let described = descriptions && mode == Mode::Book;
     let mut spans: HashMap<&str, Vec<&Range>> = HashMap::new();
-    if mode == Mode::Slice {
+    let mut dialogue: HashMap<&str, Vec<Range>> = HashMap::new();
+    if mode == Mode::Slice || described {
         for span in &seg.spans {
             spans.entry(&span.block_id).or_default().push(&span.range);
+            if described && span.kind == "dialogue" {
+                dialogue
+                    .entry(&span.block_id)
+                    .or_default()
+                    .push(span.range.clone());
+            }
         }
     }
     for b in &sources {
@@ -1070,6 +1082,43 @@ pub(crate) fn mentions_indexed(
                     .collect()
             }
         };
+        // A description never overlaps a name ("this Nurse" is the name "Nurse"), so mention
+        // ids, which hash the range, stay distinct, and it lies inside one span, as every
+        // mention must.
+        let described_here: Vec<(Range, String)> = if described {
+            let within = spans.get(bid.as_str());
+            crate::descriptions::find(
+                &b.text,
+                dialogue.get(bid.as_str()).map(Vec::as_slice).unwrap_or(&[]),
+            )
+            .into_iter()
+            .filter(|(r, _)| {
+                !found.iter().any(|n| n.start < r.end && r.start < n.end)
+                    && within.is_some_and(|ranges| {
+                        ranges.iter().any(|s| s.start <= r.start && r.end <= s.end)
+                    })
+            })
+            .collect()
+        } else {
+            vec![]
+        };
+        for (r, _) in described_here {
+            out.push(Mention {
+                mention_id: id(
+                    "mention",
+                    &[
+                        &seg.reading_book.sha256,
+                        bid,
+                        &r.start.to_string(),
+                        &r.end.to_string(),
+                    ],
+                ),
+                block_id: bid.clone(),
+                text: b.text[r.start..r.end].into(),
+                range: r,
+                kind: "description".into(),
+            });
+        }
         for r in found {
             out.push(Mention {
                 mention_id: id(
@@ -1118,7 +1167,8 @@ pub(crate) fn mentions_indexed(
     Ok(out)
 }
 /// Where a group of mentions lives. Whole-book mode scopes a name to its reading book and
-/// chapter, as it always has. Slice mode (version 2 mention sets) scopes a name to the set
+/// chapter, as it always has, and a description (made under the speaker-ranker profiles) to
+/// its mention set, which is one chapter of one book. Slice mode (version 2 mention sets) scopes a name to the set
 /// of mention sets in the request, so the same name in two chapters is one candidate, and
 /// scopes a description to the chapter that carries it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1130,6 +1180,9 @@ enum GroupKey {
     Name(String),
     /// Version 2 description: (slice digest, chapter id, lowercased text).
     Description(String, String, String),
+    /// Version 1 description: (reading book digest, chapter id, lowercased text). Last, so the
+    /// candidates of names keep their order.
+    ChapterDescription(String, String, String),
 }
 /// Lowercased names that are only a title or an honorific. Such a name ("M", "Mr", "Sire")
 /// says nothing about who is meant, so in slice mode it is never a candidate. A single
@@ -1189,6 +1242,10 @@ impl GroupKey {
             Self::Description(slice, chapter, key) => {
                 id("candidate", &["slice-description", slice, chapter, key])
             }
+            // The extra "description" part keeps it apart from the name of the same text.
+            Self::ChapterDescription(reading, chapter, key) => {
+                id("candidate", &[reading, chapter, "description", key])
+            }
         }
     }
 }
@@ -1231,6 +1288,11 @@ pub(crate) fn reconcile_sets(sets: &mut Vec<(ArtifactRef, Mentions)>) -> Result<
                     None => continue,
                 },
                 ("description", true) => GroupKey::Description(
+                    set.reading_book.sha256.clone(),
+                    set.chapter_id.clone(),
+                    key,
+                ),
+                ("description", false) => GroupKey::ChapterDescription(
                     set.reading_book.sha256.clone(),
                     set.chapter_id.clone(),
                     key,

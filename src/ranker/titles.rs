@@ -98,7 +98,8 @@ fn split(text: &str) -> Option<(&'static str, usize)> {
     None
 }
 
-/// Cast's default mention set, from one made under this profile.
+/// Cast's default mention set, from one made under this profile. Descriptions ("a nurse") are
+/// this profile's too and go: the default set has none.
 pub(crate) fn strip(set: &Mentions) -> Mentions {
     let sha = &set.reading_book.sha256;
     let mut out = set.clone();
@@ -129,6 +130,7 @@ pub(crate) fn strip(set: &Mentions) -> Mentions {
                     kind: "name".into(),
                 });
             }
+            None if m.kind == "description" => {}
             None => out.mentions.push(m.clone()),
         }
     }

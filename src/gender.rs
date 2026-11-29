@@ -123,7 +123,7 @@ const FEMALE_CIVIL: [&str; 10] = [
 ];
 /// Nouns that say a person's gender, before a name ("his sister Flora") or in an
 /// apposition after it ("Flora, my sister").
-const FEMALE_NOUNS: [&str; 34] = [
+pub(crate) const FEMALE_NOUNS: [&str; 34] = [
     "sister",
     "daughter",
     "mother",
@@ -159,7 +159,7 @@ const FEMALE_NOUNS: [&str; 34] = [
     "grand-mère",
     "demoiselle",
 ];
-const MALE_NOUNS: [&str; 33] = [
+pub(crate) const MALE_NOUNS: [&str; 33] = [
     "brother",
     "son",
     "father",
@@ -649,9 +649,28 @@ pub(crate) fn annotate(
     // Whole-book mode keeps one candidate per chapter and name; what the text says of a
     // name is read across the proposal, as slice mode groups it, so "Random" has one
     // gender in every chapter. Mixed explicit cues still give unknown.
+    // A whole-book description ("nurse") keeps a tally of its own: it is never the named
+    // person whose label reads the same ("Nurse"), and must not change that person's gender.
+    let key = |candidate: &crate::Candidate| {
+        let described = candidate.evidence.first().is_some_and(|e| {
+            position.get(&e.mentions).is_some_and(|&i| {
+                sets[i].0.schema_version == 1
+                    && grouped[i]
+                        .by_id
+                        .get(e.mention_id.as_str())
+                        .is_some_and(|m| m.kind == "description")
+            })
+        });
+        if described {
+            format!("description\u{1f}{}", name_key(candidate))
+        } else {
+            name_key(candidate)
+        }
+    };
+    let keys: Vec<String> = candidates.candidates.iter().map(key).collect();
     let mut tallies: HashMap<String, Tally> = HashMap::new();
-    for candidate in &candidates.candidates {
-        let tally = tallies.entry(name_key(candidate)).or_default();
+    for (candidate, key) in candidates.candidates.iter().zip(&keys) {
+        let tally = tallies.entry(key.clone()).or_default();
         for e in &candidate.evidence {
             let Some(&i) = position.get(&e.mentions) else {
                 continue;
@@ -661,11 +680,11 @@ pub(crate) fn annotate(
             }
         }
     }
-    for candidate in &mut candidates.candidates {
+    for (candidate, key) in candidates.candidates.iter_mut().zip(&keys) {
         candidate.gender = Some(if candidate.labels.iter().all(|l| not_a_name(l)) {
             Gender::Unknown
         } else {
-            tallies[&name_key(candidate)].decide(2)
+            tallies[key].decide(2)
         });
     }
     candidates.storyteller_gender = Some(storyteller(texts, &grouped).decide(3));

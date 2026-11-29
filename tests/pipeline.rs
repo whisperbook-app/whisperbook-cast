@@ -29,7 +29,29 @@ impl Fixture {
     }
     fn call(&mut self, op: &str, payload: Value) -> (ArtifactRef, Value) {
         let inv = self.inv(op, payload);
-        let ctx = ExecutionContext::new(self.dir.path(), self.grants.clone()).unwrap();
+        self.run(inv)
+    }
+    /// `call` under another profile; a speaker-ranker profile names and is granted its
+    /// pinned model assets.
+    fn call_as(
+        &mut self,
+        op: &str,
+        payload: Value,
+        profile: &str,
+        features: &[&str],
+    ) -> (ArtifactRef, Value) {
+        let mut inv = self.inv(op, payload);
+        inv.request.execution_profile.profile_id = profile.into();
+        inv.request.required_features = features.iter().map(|f| f.to_string()).collect();
+        if profile == "en-speaker-ranker-v1" {
+            inv.request.execution_profile.model_assets = ranker_model_refs();
+            inv.request.input_artifacts.extend(ranker_model_refs());
+        }
+        self.run(inv)
+    }
+    fn run(&mut self, inv: Invocation) -> (ArtifactRef, Value) {
+        let ctx =
+            ExecutionContext::new(self.dir.path(), inv.request.input_artifacts.clone()).unwrap();
         let events = execute(&inv, &ctx);
         let last = serde_json::to_value(events.last().unwrap()).unwrap();
         assert_eq!(last["type"], "completed", "{last}");
@@ -614,4 +636,173 @@ fn optional_roles_retain_exact_narration_but_never_propose_characters() {
     let (_, cast) = f.call("cast.reconcile", json!({"mention_sets":[mentions]}));
     assert_eq!(cast["candidates"].as_array().unwrap().len(), 1);
     assert_eq!(cast["candidates"][0]["labels"], json!(["Bob"]));
+}
+
+#[test]
+fn descriptions_only_under_ranker_profiles() {
+    let mut f = Fixture::new("Alice said, \"Hello.\" A nurse came in.");
+    let (seg, _) = f.call(
+        "cast.segment",
+        json!({"reading_book":f.reading,"chapter_id":"ch"}),
+    );
+    let payload = json!({"reading_book":f.reading,"segmentation":seg});
+    let (rules, rules_set) = f.call_as("cast.mentions", payload.clone(), "rules-en-fr-v1", &[]);
+    let (ranker, ranker_set) = f.call_as("cast.mentions", payload, "en-speaker-ranker-v1", &[]);
+    let kinds = |set: &Value| -> Vec<(String, String)> {
+        set["mentions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["kind"].as_str().unwrap().to_string(),
+                    m["text"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    assert!(kinds(&rules_set).iter().all(|(k, _)| k != "description"));
+    let described: Vec<_> = kinds(&ranker_set)
+        .into_iter()
+        .filter(|(k, _)| k == "description")
+        .collect();
+    assert_eq!(described, vec![("description".into(), "nurse".into())]);
+    // Without its description the ranker's set is the rules' set, mention for mention.
+    let mut without = ranker_set["mentions"].clone();
+    without
+        .as_array_mut()
+        .unwrap()
+        .retain(|m| m["kind"] != "description");
+    assert_eq!(without, rules_set["mentions"]);
+
+    let gender = ["cast.candidate_gender.v1"];
+    let (_, from_rules) = f.call_as(
+        "cast.reconcile",
+        json!({"mention_sets":[rules]}),
+        "rules-en-fr-v1",
+        &gender,
+    );
+    let (c, from_ranker) = f.call_as(
+        "cast.reconcile",
+        json!({"mention_sets":[ranker]}),
+        "rules-en-fr-v1",
+        &gender,
+    );
+    let candidates = from_ranker["candidates"].as_array().unwrap();
+    let nurse: Vec<&Value> = candidates
+        .iter()
+        .filter(|c| c["labels"] == json!(["nurse"]))
+        .collect();
+    assert_eq!(nurse.len(), 1);
+    // "nurse" is not one of gender.rs's gendered nouns, and nothing else here says.
+    assert_eq!(nurse[0]["gender"], "unknown");
+    assert_eq!(nurse[0]["evidence"].as_array().unwrap().len(), 1);
+    // The name candidates are those of the rules' set, gender included.
+    let names = |cast: &Value| -> Vec<(Value, Value)> {
+        cast["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["labels"] != json!(["nurse"]))
+            .map(|c| (c["labels"].clone(), c["gender"].clone()))
+            .collect()
+    };
+    assert_eq!(names(&from_ranker), names(&from_rules));
+    assert!(!names(&from_rules).is_empty());
+
+    // A version-1 description candidate is valid evidence: describe and attribute accept it.
+    let (_, sheet) = f.call(
+        "cast.describe",
+        json!({"cast_candidates":c,"candidate_id":nurse[0]["candidate_id"]}),
+    );
+    assert!(sheet["description"]
+        .as_str()
+        .unwrap()
+        .starts_with("Mentioned as nurse."));
+    f.call(
+        "cast.attribute",
+        json!({"reading_book":f.reading,"segmentation":seg,"cast_candidates":c}),
+    );
+}
+
+#[test]
+fn a_description_candidate_never_answers_for_a_name() {
+    // "Nurse said" is a name to the rules; the chapter's "the nurse" is a description
+    // candidate with the same lowercased label, which must not make the rules' answer ambiguous.
+    let mut f = Fixture::new("\"Hello,\" Nurse said. The nurse left.");
+    let (seg, _) = f.call(
+        "cast.segment",
+        json!({"reading_book":f.reading,"chapter_id":"ch"}),
+    );
+    let (m, _) = f.call_as(
+        "cast.mentions",
+        json!({"reading_book":f.reading,"segmentation":seg}),
+        "en-speaker-ranker-v1",
+        &[],
+    );
+    let (c, cast) = f.call("cast.reconcile", json!({"mention_sets":[m]}));
+    let id_of = |label: &str| {
+        cast["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["labels"] == json!([label]))
+            .unwrap()["candidate_id"]
+            .clone()
+    };
+    assert_ne!(id_of("Nurse"), id_of("nurse"));
+    let (_, a) = f.call_as(
+        "cast.attribute",
+        json!({"reading_book":f.reading,"segmentation":seg,"cast_candidates":c}),
+        "rules-en-fr-v1",
+        &[],
+    );
+    let spoken: Vec<&Value> = a["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["speaker_kind"] != "narrator")
+        .collect();
+    assert_eq!(spoken.len(), 1);
+    assert_eq!(spoken[0]["speaker_kind"], "candidate", "{a}");
+    assert_eq!(spoken[0]["candidate_id"], id_of("Nurse"));
+}
+
+#[test]
+fn a_description_never_changes_the_gender_of_a_name() {
+    // The name "Widow" and the description "widow" share a lowercased label; the description's
+    // noun is female, the pronouns after the name are male. Each keeps its own.
+    let mut f = Fixture::new("Widow stood. He laughed. Widow sat. He smiled. The widow left.");
+    let (seg, _) = f.call(
+        "cast.segment",
+        json!({"reading_book":f.reading,"chapter_id":"ch"}),
+    );
+    let payload = json!({"reading_book":f.reading,"segmentation":seg});
+    let (rules, _) = f.call_as("cast.mentions", payload.clone(), "rules-en-fr-v1", &[]);
+    let (ranker, _) = f.call_as("cast.mentions", payload, "en-speaker-ranker-v1", &[]);
+    let gender = ["cast.candidate_gender.v1"];
+    let of = |cast: &Value, label: &str| {
+        cast["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["labels"] == json!([label]))
+            .unwrap()["gender"]
+            .clone()
+    };
+    let (_, from_rules) = f.call_as(
+        "cast.reconcile",
+        json!({"mention_sets":[rules]}),
+        "default",
+        &gender,
+    );
+    let (_, from_ranker) = f.call_as(
+        "cast.reconcile",
+        json!({"mention_sets":[ranker]}),
+        "default",
+        &gender,
+    );
+    assert_eq!(of(&from_rules, "Widow"), "male");
+    assert_eq!(of(&from_ranker, "Widow"), "male");
+    assert_eq!(of(&from_ranker, "widow"), "female");
 }

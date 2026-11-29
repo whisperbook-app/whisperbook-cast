@@ -1,4 +1,5 @@
 //! Standalone EN/FR cast proposals with explicit rules and pinned offline neural attribution.
+mod descriptions;
 mod ffi;
 mod gender;
 pub use gender::Gender;
@@ -1074,7 +1075,10 @@ fn run_with_inputs(
             validate_aux(inputs, &p.context, p.constraints.as_ref(), slice)?;
             let book = load_text(inputs, &p.reading_book, slice, &p.context)?;
             let seg = read_segmentation(inputs, &p.segmentation, &p.reading_book, &book, slice)?;
-            let mut mentions = rules::mentions_indexed(&book, &book.index, &seg, mode(slice))?;
+            // Only the speaker-ranker profiles describe unnamed people ("a nurse"): every other
+            // profile's mention sets stay byte for byte what they were.
+            let mut mentions =
+                rules::mentions_indexed(&book, &book.index, &seg, mode(slice), ranker)?;
             if ranker {
                 // en-speaker-ranker-v1 keeps "Mr. Bennet" and "Mrs. Bennet" apart (owner, 2026-11-19).
                 if slice {
@@ -1179,6 +1183,14 @@ fn run_with_inputs(
             if let Some(r) = &p.prior_attribution {
                 let _: Value = read(inputs, r, "whisperbook.attribution")?;
             }
+            // Whole-book engines name speakers by name: a description candidate ("nurse") would
+            // make the rules' "Nurse said" ambiguous, and the ranker's roster maps names to
+            // candidates by label. Every engine sees the candidates it saw before descriptions.
+            let candidates = if slice {
+                candidates
+            } else {
+                name_candidates(&candidates, &sets)
+            };
             let scoped = chapter_candidates(&candidates, &sets, &p.reading_book, &seg.chapter_id);
             let mut decisions = if ranker {
                 if slice {
@@ -1678,6 +1690,28 @@ fn validated_mentions(
     rules::validate_mentions(&book, &book.index, &seg, &mentions)?;
     Ok(Arc::new(mentions))
 }
+/// `cast` without its version-1 description candidates: those whose evidence is not all names.
+/// Before descriptions, no other version-1 candidate was valid.
+fn name_candidates(cast: &Candidates, sets: &HashMap<ArtifactRef, Arc<Mentions>>) -> Candidates {
+    let described: HashSet<(&str, &str)> = sets
+        .iter()
+        .flat_map(|(r, set)| {
+            set.mentions
+                .iter()
+                .filter(|m| m.kind == "description")
+                .map(move |m| (r.sha256.as_str(), m.mention_id.as_str()))
+        })
+        .collect();
+    let mut out = cast.clone();
+    if !described.is_empty() {
+        out.candidates.retain(|c| {
+            !c.evidence
+                .iter()
+                .any(|e| described.contains(&(e.mentions.sha256.as_str(), e.mention_id.as_str())))
+        });
+    }
+    out
+}
 // Only explicit mention evidence scopes a name cluster to a chapter. Identical
 // labels in another chapter are not proof of the same character.
 fn chapter_candidates(
@@ -1755,14 +1789,14 @@ fn validate_candidate_evidence(
 ) -> Result<(), Error> {
     // Mention ids are indexed once per set. The first mention of an id is the one found,
     // as a scan would: the sets of other chapters reach slice mode unvalidated.
-    let mention_indexes: HashMap<&ArtifactRef, (u32, HashMap<&str, &Mention>)> = sets
+    let mention_indexes: HashMap<&ArtifactRef, HashMap<&str, &Mention>> = sets
         .iter()
         .map(|(r, set)| {
             let mut index = HashMap::with_capacity(set.mentions.len());
             for m in &set.mentions {
                 index.entry(m.mention_id.as_str()).or_insert(m);
             }
-            (r, (set.schema_version, index))
+            (r, index)
         })
         .collect();
     let mut ids = HashSet::new();
@@ -1775,7 +1809,7 @@ fn validate_candidate_evidence(
         }
         let labels: HashSet<_> = c.labels.iter().map(|l| l.to_lowercase()).collect();
         for e in &c.evidence {
-            let (version, set) = mention_indexes.get(&e.mentions).ok_or_else(|| {
+            let set = mention_indexes.get(&e.mentions).ok_or_else(|| {
                 Error::new(
                     "invalid_artifact",
                     "candidate evidence outside mention_sets",
@@ -1784,10 +1818,10 @@ fn validate_candidate_evidence(
             let m = set.get(e.mention_id.as_str()).ok_or_else(|| {
                 Error::new("invalid_artifact", "candidate evidence missing mention")
             })?;
-            // A description is evidence only in slice mode, and only for a candidate that
-            // stays inside the one chapter (mention set) that carries it.
+            // A description is evidence only for a candidate that stays inside the one
+            // mention set (one chapter) that carries it: in slice mode, and in whole-book mode
+            // since the speaker-ranker profiles describe unnamed people.
             let described = m.kind == "description"
-                && *version == 2
                 && c.evidence.iter().all(|other| other.mentions == e.mentions);
             if (m.kind != "name" && !described) || !labels.contains(&m.text.to_lowercase()) {
                 return Err(Error::new(
