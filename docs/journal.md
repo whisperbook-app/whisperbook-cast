@@ -184,3 +184,18 @@ On the owner's Amber book, chapters 2 to 6 were replayed from the phone's inputs
 - 1.9.0 changes 2 of 3,644 decisions, both from `unknown` to a description (`man` in chapter 5, `woman` in chapter 6). The model's best names for these lines are Random and Moire, so both are split voices.
 - In chapter 2, the description candidates `nurse`, `orderly` and `guy` now exist, but all 16 nurse and orderly lines stay `unknown`. Their tags are "she replied" and "he asked", which this rule does not read.
 - Candidates go from 25,402 to 26,041 (639 descriptions). In chapters 2 to 6 they go from 83, 114, 100, 228 and 222 to 86, 118, 112, 236 and 230.
+
+## 2026-11-29: the model's name beside a description answer; the title rule (1.10.0)
+
+Implementation release 1.10.0 changes only the lines that the 1.9.0 description tag gives to a description candidate, under the three `en-speaker-ranker-v1` profiles (CPU, NPU, GPU). Every other decision, the candidates and the mentions are unchanged from 1.9.0; the wire has no new field.
+
+The measured basis (rune-whisperbook, `.superpowers/sdd/2026-11-29-v4-descriptions-plan/merge-signals.md`, on 1.9.0 runs of 8 PDNC books): 906 of 1,267 labelled description-answer lines are split voice, since the speaker has a name candidate in the same chapter. The title rule was right on 26 of 26 lines with one candidate. A vote of the model's best names over a description candidate's lines (probability at least 0.5, at least 3 votes, a share of at least 0.75) was right on 227 of 278 lines (0.817).
+
+Two changes, both in `src/ranker.rs`:
+
+1. **The model's name as the alternative.** A line that stays with the description candidate carries one alternative: the Cast candidate `candidate_for` maps the model's best roster name for that line to (`best_name`, the first of equal maxima, never the "none" column), with its softmax probability as `confidence`. The decision's own `confidence` stays null. When the name maps to no candidate, `alternatives` stays `[]`. A host can read these to suggest "same person as Mr. Losberne?".
+2. **The title rule.** When the chapter has exactly one name candidate with a label of two or more words whose first word equals the description's last word ("Doctor Losberne" for "doctor"), the line goes straight to that candidate, with the tag's description range as evidence and no alternative. With two such candidates ("Doctor Losberne", "Doctor Grimwig") the line keeps the description candidate and the alternative. The tag still acts only on open lines, so a model answer at the threshold is never touched.
+
+A new observation `ranker_titled_description_answers` counts the lines the title rule moved; `ranker_description_answers` now counts only those that stayed with the description candidate.
+
+Numbers, the title rule's precision on the 8 PDNC books and Amber, and the byte-identity check against 1.9.0 are pending (the next task of the plan).

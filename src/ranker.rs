@@ -16,7 +16,11 @@
 //!   name of the other gender; and the open sentences of a quote take the one speaker its
 //!   answered sentences were given;
 //! - since 1.9.0, a quote tagged with a description ("said the nurse") that the model leaves open
-//!   goes to the chapter's description candidate of that key, whom the roster cannot name.
+//!   goes to the chapter's description candidate of that key, whom the roster cannot name;
+//! - since 1.10.0, such a line carries the model's own best roster name as its one alternative
+//!   (the candidate `candidate_for` maps it to, with its probability), and when the chapter has
+//!   exactly one name candidate titled with the key's last word ("Doctor Losberne" for "doctor")
+//!   the line goes straight to it, with no alternative.
 //!
 //! The model names a roster name; the decision names a Cast candidate: the one whose labels hold
 //! that name, else, for a titled name ("Mrs. Bennet"), the one whose labels hold the name without
@@ -218,8 +222,7 @@ pub(crate) fn softmax(row: &[f32]) -> Vec<f32> {
 }
 
 /// The best roster index of a softmax row (the first of equal maxima; the last column, "none of
-/// them", never wins) and its probability, for the debug dump.
-#[cfg(debug_assertions)]
+/// them", never wins) and its probability.
 fn best_name(probs: &[f32]) -> (usize, f64) {
     let mut best = 0;
     for k in 1..probs.len().saturating_sub(1) {
@@ -431,13 +434,72 @@ fn own_names(
 /// the candidate, and where the tag's description is.
 struct Described {
     candidate_id: String,
+    /// The candidate's first label, whitespace made single.
+    label: String,
     block_id: String,
     range: crate::Range,
 }
 
-/// The decision of a line its description tag gives to a description candidate.
-fn described_decision(span_id: &str, d: &Described) -> Value {
-    json!({"span_id":span_id,"speaker_kind":"candidate","candidate_id":d.candidate_id,"confidence":null,"alternatives":[],"evidence":[{"block_id":d.block_id,"range":d.range}]})
+/// The decision of a line its description tag gives to a description candidate, with the model's
+/// best roster name for the line as its one alternative (`id`, its probability), if any.
+fn described_decision(span_id: &str, d: &Described, alternative: Option<(String, f64)>) -> Value {
+    let alternatives: Vec<Value> = alternative
+        .map(|(id, p)| json!({"candidate_id": id, "confidence": p}))
+        .into_iter()
+        .collect();
+    json!({"span_id":span_id,"speaker_kind":"candidate","candidate_id":d.candidate_id,"confidence":null,"alternatives":alternatives,"evidence":[{"block_id":d.block_id,"range":d.range}]})
+}
+
+/// The one name candidate of the chapter titled with `key`'s last word: a label of two or more
+/// words whose first word, lowercased, is that word ("Doctor Losberne" for "doctor"). Two such
+/// candidates, or none, give `None`.
+fn titled_name(key: &str, scoped: &Candidates) -> Option<String> {
+    let key = crate::descriptions::normal(key);
+    let head = key.split_whitespace().last()?.to_lowercase();
+    let mut found: Vec<&str> = scoped
+        .candidates
+        .iter()
+        .filter(|c| {
+            c.labels.iter().any(|l| {
+                let mut words = l.split_whitespace();
+                words.next().is_some_and(|w| w.to_lowercase() == head) && words.next().is_some()
+            })
+        })
+        .map(|c| c.candidate_id.as_str())
+        .collect();
+    found.dedup();
+    match found[..] {
+        [id] => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+/// The decision of a line its description tag gives to `d`, and whether the title rule moved it
+/// to the chapter's titled name. `row` is the model's softmax row for the line.
+fn description_answer(
+    span_id: &str,
+    d: &Described,
+    row: Option<&[f32]>,
+    roster: &[String],
+    scoped: &Candidates,
+    all: &Candidates,
+) -> (Value, bool) {
+    if let Some(id) = titled_name(&d.label, scoped) {
+        let titled = Described {
+            candidate_id: id,
+            label: d.label.clone(),
+            block_id: d.block_id.clone(),
+            range: d.range.clone(),
+        };
+        return (described_decision(span_id, &titled, None), true);
+    }
+    let alternative = row
+        .filter(|r| r.len() > 1 && r.len() - 1 <= roster.len())
+        .and_then(|r| {
+            let (k, p) = best_name(r);
+            candidate_for(&roster[k], scoped, all).map(|(id, _)| (id, p))
+        });
+    (described_decision(span_id, d, alternative), false)
 }
 
 /// The chapter's description candidates, by key with its whitespace made single: those of the
@@ -447,7 +509,7 @@ fn described_decision(span_id: &str, d: &Described) -> Value {
 fn chapter_descriptions(
     cast: &Candidates,
     chapter_set: Option<(&ArtifactRef, &Mentions)>,
-) -> HashMap<String, String> {
+) -> HashMap<String, (String, String)> {
     let Some((r, set)) = chapter_set else {
         return HashMap::new();
     };
@@ -457,7 +519,7 @@ fn chapter_descriptions(
         .filter(|m| m.kind == "description")
         .map(|m| m.mention_id.as_str())
         .collect();
-    let mut found: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut found: HashMap<String, Vec<(&str, String)>> = HashMap::new();
     for c in &cast.candidates {
         let ours = c
             .evidence
@@ -472,13 +534,20 @@ fn chapter_descriptions(
             .map(|l| crate::descriptions::normal(l))
             .collect();
         for k in keys {
-            found.entry(k).or_default().push(c.candidate_id.as_str());
+            let first = c
+                .labels
+                .first()
+                .map_or_else(String::new, |l| crate::descriptions::normal(l));
+            found
+                .entry(k)
+                .or_default()
+                .push((c.candidate_id.as_str(), first));
         }
     }
     found
         .into_iter()
-        .filter_map(|(k, ids)| match ids[..] {
-            [id] => Some((k, id.to_string())),
+        .filter_map(|(k, ids)| match &ids[..] {
+            [(id, label)] => Some((k, (id.to_string(), label.clone()))),
             _ => None,
         })
         .collect()
@@ -498,7 +567,7 @@ fn tagged_answers<'a>(
     roster: &[String],
     scoped: &Candidates,
     all: &Candidates,
-    descriptions: &HashMap<String, String>,
+    descriptions: &HashMap<String, (String, String)>,
     threshold: f64,
 ) -> (HashMap<&'a str, tags::Answer>, Vec<Described>) {
     let gender_of: HashMap<&str, crate::gender::Gender> = all
@@ -544,11 +613,12 @@ fn tagged_answers<'a>(
         let (preceding, following) = (before.and_then(text), after.and_then(text));
         let description = tags::description_tag(preceding, following)
             .and_then(|key| descriptions.get(&crate::descriptions::normal(&key)))
-            .and_then(|id| {
+            .and_then(|(id, label)| {
                 let (is_after, r) = tags::description_subject(preceding, following)?;
                 let n = if is_after { after? } else { before? };
                 described.push(Described {
                     candidate_id: id.clone(),
+                    label: label.clone(),
                     block_id: n.block_id.clone(),
                     range: crate::Range {
                         start: n.range.start + r.start,
@@ -1042,6 +1112,7 @@ pub(crate) fn attribute(
     let mut by_tag: HashMap<tags::How, usize> = HashMap::new();
     let mut storyteller = 0;
     let mut by_description = 0;
+    let mut by_title = 0;
     let mut via: HashMap<&'static str, usize> = HashMap::new();
     let mut decisions = Vec::with_capacity(rule_decisions.len());
     for (s, rule) in seg.spans.iter().zip(rule_decisions) {
@@ -1060,8 +1131,20 @@ pub(crate) fn attribute(
                 continue;
             }
             Some(tags::Answer::Description(d)) => {
-                by_description += 1;
-                decisions.push(described_decision(&s.span_id, &described[*d]));
+                let (decision, titled) = description_answer(
+                    &s.span_id,
+                    &described[*d],
+                    rows_of.get(&s.span_id).map(Vec::as_slice),
+                    &roster,
+                    scoped,
+                    all,
+                );
+                if titled {
+                    by_title += 1;
+                } else {
+                    by_description += 1;
+                }
+                decisions.push(decision);
                 continue;
             }
             Some(tags::Answer::Name(k, how)) => Some((*k, *how)),
@@ -1106,6 +1189,9 @@ pub(crate) fn attribute(
     }
     if by_description > 0 {
         observations.push(json!({"code":"ranker_description_answers","severity":"info","message":format!("{by_description} line(s) tagged with a description (\"said the nurse\") went to the chapter's description candidate.")}));
+    }
+    if by_title > 0 {
+        observations.push(json!({"code":"ranker_titled_description_answers","severity":"info","message":format!("{by_title} line(s) tagged with a description went to the chapter's name titled with it (\"said the doctor\" → \"Doctor Losberne\").")}));
     }
     if mapper.retitled > 0 {
         observations.push(json!({"code":"ranker_titled_rule_answers","severity":"info","message":format!("{} rule answer(s) moved to the titled candidate whose mention holds the rule's name (\"Mrs. Bennet\" around \"Bennet\").", mapper.retitled)}));
@@ -1222,12 +1308,29 @@ mod description_tests {
     /// `p`, then "none of them": a decision built as `attribute` builds it, or `None` when the
     /// ranker gives nothing and the rules' own decision (`unknown`) stands.
     fn decide(c: &Chapter, p: f32) -> Option<Value> {
+        decide_with(c, p, &["Mrs. Bedwin"], &[("c-bedwin", "Mrs. Bedwin")])
+    }
+
+    /// As `decide`, over the roster `roster` (the model's row is `p` on its first name, the rest
+    /// on "none of them") and with `names` (id, label) as the chapter's name candidates.
+    fn decide_with(c: &Chapter, p: f32, roster: &[&str], names: &[(&str, &str)]) -> Option<Value> {
         let text_of: HashMap<&str, &str> = [("b1", c.text.as_str())].into();
         let open: HashSet<&str> = ["d1"].into();
-        let rows: HashMap<String, Vec<f32>> = [("d1".to_string(), vec![p, 1.0 - p])].into();
-        let roster = vec!["Mrs. Bedwin".to_string()];
+        let mut row = vec![0.0; roster.len() + 1];
+        row[0] = p;
+        row[roster.len()] = 1.0 - p;
+        let rows: HashMap<String, Vec<f32>> = [("d1".to_string(), row)].into();
+        let roster: Vec<String> = roster.iter().map(|n| n.to_string()).collect();
         let names = crate::Candidates {
-            candidates: c.cast.candidates[..1].to_vec(),
+            candidates: names
+                .iter()
+                .map(|(id, label)| Candidate {
+                    candidate_id: id.to_string(),
+                    labels: vec![label.to_string()],
+                    evidence: vec![],
+                    gender: None,
+                })
+                .collect(),
             ..c.cast.clone()
         };
         let descriptions = chapter_descriptions(&c.cast, Some((&c.set, &c.mentions)));
@@ -1243,7 +1346,17 @@ mod description_tests {
             THRESHOLD,
         );
         match chosen.get("d1")? {
-            tags::Answer::Description(d) => Some(described_decision("d1", &described[*d])),
+            tags::Answer::Description(d) => Some(
+                description_answer(
+                    "d1",
+                    &described[*d],
+                    rows.get("d1").map(Vec::as_slice),
+                    &roster,
+                    &names,
+                    &names,
+                )
+                .0,
+            ),
             tags::Answer::Name(k, _) => candidate_for(&roster[*k], &names, &names).map(|(id, _)| {
                 json!({"span_id":"d1","speaker_kind":"candidate","candidate_id":id,"confidence":null,"alternatives":[],"evidence":[]})
             }),
@@ -1265,7 +1378,8 @@ mod description_tests {
             decide(&c, 0.60),
             Some(
                 json!({"span_id":"d1","speaker_kind":"candidate","candidate_id":"c-nurse",
-                "confidence":null,"alternatives":[],
+                "confidence":null,
+                "alternatives":[{"candidate_id":"c-bedwin","confidence":f64::from(0.6f32)}],
                 "evidence":[{"block_id":"b1","range":{"start":at,"end":at + "nurse".len()}}]})
             )
         );
@@ -1284,5 +1398,88 @@ mod description_tests {
         assert_eq!(decide(&c, 0.60).unwrap()["candidate_id"], "c-old woman");
         let c = chapter(" said the old woman.", &[("old  woman", true)]);
         assert_eq!(decide(&c, 0.60).unwrap()["candidate_id"], "c-old  woman");
+    }
+
+    const BEDWIN: (&str, &str) = ("c-bedwin", "Mrs. Bedwin");
+
+    #[test]
+    fn description_line_carries_the_models_name() {
+        let c = chapter(" said the nurse.", &[("nurse", true)]);
+        let d = decide_with(&c, 0.75, &["Mrs. Bedwin"], &[BEDWIN]).unwrap();
+        assert_eq!(d["candidate_id"], "c-nurse");
+        assert_eq!(d["confidence"], Value::Null);
+        assert_eq!(
+            d["alternatives"],
+            json!([{"candidate_id":"c-bedwin","confidence":0.75}])
+        );
+    }
+
+    #[test]
+    fn description_line_without_a_mapped_name_has_no_alternative() {
+        let c = chapter(" said the nurse.", &[("nurse", true)]);
+        let d = decide_with(&c, 0.75, &["Nobody"], &[BEDWIN]).unwrap();
+        assert_eq!(d["candidate_id"], "c-nurse");
+        assert_eq!(d["alternatives"], json!([]));
+    }
+
+    #[test]
+    fn title_rule_gives_the_line_to_doctor_losberne() {
+        let c = chapter(" said the doctor.", &[("doctor", true)]);
+        let at = c.text.rfind("doctor").unwrap();
+        let d = decide_with(
+            &c,
+            0.75,
+            &["Mrs. Bedwin"],
+            &[("c-losberne", "Doctor Losberne"), BEDWIN],
+        )
+        .unwrap();
+        assert_eq!(d["candidate_id"], "c-losberne");
+        assert_eq!(d["confidence"], Value::Null);
+        assert_eq!(d["alternatives"], json!([]));
+        assert_eq!(
+            d["evidence"],
+            json!([{"block_id":"b1","range":{"start":at,"end":at + "doctor".len()}}])
+        );
+    }
+
+    #[test]
+    fn title_rule_needs_one_titled_name() {
+        let c = chapter(" said the doctor.", &[("doctor", true)]);
+        let d = decide_with(
+            &c,
+            0.75,
+            &["Mrs. Bedwin"],
+            &[
+                ("c-losberne", "Doctor Losberne"),
+                ("c-grimwig", "Doctor Grimwig"),
+                BEDWIN,
+            ],
+        )
+        .unwrap();
+        assert_eq!(d["candidate_id"], "c-doctor");
+        assert_eq!(
+            d["alternatives"],
+            json!([{"candidate_id":"c-bedwin","confidence":0.75}])
+        );
+    }
+
+    #[test]
+    fn title_rule_ignores_one_word_labels() {
+        let c = chapter(" said the doctor.", &[("doctor", true)]);
+        let d = decide_with(&c, 0.75, &["Mrs. Bedwin"], &[("c-dr", "Doctor"), BEDWIN]).unwrap();
+        assert_eq!(d["candidate_id"], "c-doctor");
+    }
+
+    #[test]
+    fn title_rule_never_overrides_a_sure_model() {
+        let c = chapter(" said the doctor.", &[("doctor", true)]);
+        let d = decide_with(
+            &c,
+            0.99,
+            &["Mrs. Bedwin"],
+            &[("c-losberne", "Doctor Losberne"), BEDWIN],
+        )
+        .unwrap();
+        assert_eq!(d["candidate_id"], "c-bedwin");
     }
 }
