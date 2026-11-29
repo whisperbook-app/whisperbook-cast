@@ -92,28 +92,32 @@ fn description_before() -> &'static Regex {
 }
 
 /// Where the subject of the description tag next to a quote is: in the following narration
-/// (`true`) or the preceding one, and its byte range there. The following one first, as for
-/// [`tag`]. A possessive ("said the doctor's wife") names someone else, and after the quote, a
-/// capitalised "The nurse said nothing." opens a new sentence, as "She" does.
+/// (`true`) or the preceding one, and its byte range there. A possessive ("said the doctor's
+/// wife") names someone else, and after the quote, a capitalised "The nurse said nothing." opens a
+/// new sentence, as "She" does. The following narration first, as for [`tag`], and the preceding
+/// one only when the following one holds no speech tag at all: in `“A,” said the nurse. “B,” he
+/// said.` B is his, and a tag that names someone else ("said the doctor's wife") still is B's own.
 fn description_phrase<'a>(
     preceding: Option<&'a str>,
     following: Option<&'a str>,
 ) -> Option<(bool, &'a str, std::ops::Range<usize>)> {
-    let subject = |text: &str, after: bool| {
-        let re = if after {
-            description_after()
-        } else {
-            description_before()
-        };
-        let c = re.captures(text)?;
+    let subject = |text: &str, c: regex::Captures<'_>, after: bool| {
         let d = c.name("d1").or_else(|| c.name("d2"))?;
         let possessive = text[d.end()..].starts_with(['\'', '’']);
         let new_sentence = after && d.as_str().starts_with(char::is_uppercase);
         (!possessive && !new_sentence).then(|| d.range())
     };
-    following
-        .and_then(|t| Some((true, t, subject(t, true)?)))
-        .or_else(|| preceding.and_then(|t| Some((false, t, subject(t, false)?))))
+    if let Some(t) = following {
+        if let Some(c) = description_after().captures(t) {
+            return Some((true, t, subject(t, c, true)?));
+        }
+        if after().is_match(t) {
+            return None;
+        }
+    }
+    let t = preceding?;
+    let c = description_before().captures(t)?;
+    Some((false, t, subject(t, c, false)?))
 }
 
 /// The key (`descriptions::key`) of the description tag next to a quote: `“Hush,” said the
@@ -187,9 +191,10 @@ fn best(row: &[f32]) -> Option<(usize, f64)> {
 /// For each run and sentence, what the ranker answers, rules aside: the model's best name at
 /// `threshold`, unless the run's tag says otherwise. "I said" is the storyteller's line. "she
 /// said" / "he said" drops a name whose candidate is known to be of the other gender. Then a quote
-/// whose answered sentences all name one speaker gives that speaker to its other sentences. Then
-/// the run's description tag, if it names a candidate, takes every sentence still open, whether
-/// the model scored it or not. Runs the rules answered get `None` throughout.
+/// whose answered sentences all name one speaker gives that speaker to its other sentences. Then,
+/// in a quote the model named no one in, the run's description tag, if it names a candidate,
+/// takes every sentence, whether the model scored it or not. Runs the rules answered get `None`
+/// throughout.
 ///
 /// Measured against PDNC's labels (rules first, then the model at 0.977, CPU path; the table is in
 /// docs/journal.md): on four third-person novels, 291 lines gained and 20 lost (all by the quote
@@ -238,7 +243,10 @@ pub(crate) fn answers(
                     }
                 }
             }
-            if let Some(d) = run.description {
+            // One quote, one speaker: a quote the model gave a name keeps it, even where the
+            // spread could not reach (a sentence without tokens).
+            let named = out.iter().any(|c| matches!(c, Some(Answer::Name(..))));
+            if let (Some(d), false) = (run.description, named) {
                 for c in out.iter_mut().filter(|c| c.is_none()) {
                     *c = Some(Answer::Description(d));
                 }
@@ -343,6 +351,29 @@ mod description_tests {
         assert_eq!(
             description_tag(Some("The nurse said that it was later: "), None),
             None
+        );
+    }
+
+    #[test]
+    fn the_quotes_own_tag_wins_over_a_preceding_description() {
+        // “A,” said the nurse. “B,” he said. — B is his.
+        assert_eq!(
+            description_tag(Some(" said the nurse. "), Some(" he said.")),
+            None
+        );
+        // A following tag rejected as a possessive still is the quote's own tag.
+        assert_eq!(
+            description_tag(Some(" said the nurse. "), Some(" said the doctor’s wife.")),
+            None
+        );
+        assert_eq!(
+            description_subject(Some(" said the nurse. "), Some(" he said.")),
+            None
+        );
+        // With no tag after the quote, the preceding one still counts.
+        assert_eq!(
+            description_tag(Some(" said the nurse. "), Some(" It was late.")),
+            Some("nurse".into())
         );
     }
 
@@ -571,6 +602,22 @@ mod choice_tests {
                 vec![Some(Answer::Description(7)); 2],
                 vec![Some(Answer::Description(7))],
             ]
+        );
+    }
+
+    #[test]
+    fn a_description_never_splits_a_quote_the_model_gave_a_name() {
+        // The second sentence kept no tokens, so the quote spread cannot reach it.
+        let sure = row([0.004, 0.99, 0.003, 0.0, 0.003]);
+        let runs = [RunInput {
+            tag: None,
+            description: Some(7),
+            open: true,
+            rows: vec![Some(&sure), None],
+        }];
+        assert_eq!(
+            answers(&runs, &genders(), T),
+            vec![vec![Some(Answer::Name(1, How::Model)), None]]
         );
     }
 
