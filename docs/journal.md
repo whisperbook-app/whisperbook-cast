@@ -152,4 +152,32 @@ The order, for each sentence of a quote the rules leave open:
 
 The tag takes every sentence of the quote, but only of a quote in which the model named no one: one quote is never split between a name and a description. So the tag answers only lines that 1.8.0 left unknown. It never overrides a sure model: on a line tagged "said the old lady" where the model names Mrs. Bedwin at 0.99, Mrs. Bedwin keeps it. A pronoun veto never drops a description answer, since the tag names the person. The decision carries the tag's description as its evidence; an observation, `ranker_description_answers`, counts these lines.
 
-Measured numbers: see Task 4.
+Measured with whisperbook-speaker-model's recorded PDNC chains on the Mac (CPU path, debug builds of 1.8.0 at 097330f and 1.9.0 at 1bb7c35). Cast's own decisions are scored against PDNC's labels by rune-whisperbook's `integration/unnamed-speakers/unnamed_check.py`. Every line PDNC labels counts, including lines whose speaker is off the roster. A name is judged as `eval/phase1_check.py` judges it (one of the speaker's names, bare surnames included). A description is right when its key is one of the speaker's PDNC aliases without its article.
+
+| Book | 1.8.0: right / wrong / open | 1.9.0 | Description answers | Right by PDNC aliases | Split voice | Real errors |
+|---|---|---|---|---|---|---|
+| *Pride and Prejudice* | 1,214 / 26 / 2,358 | unchanged | 0 | | | |
+| *Hard Times* | 1,463 / 13 / 2,874 | 1,521 / 41 / 2,788 | 86 | 58 | 43 | 0 |
+| *Oliver Twist* | 1,686 / 21 / 4,432 | 1,862 / 793 / 3,484 | 948 | 176 | 776 | 2 |
+| *The Age of Innocence* | 839 / 48 / 1,590 | 843 / 67 / 1,567 | 23 | 4 | 18 | 0 |
+| *The Sign of the Four* | 568 / 1 / 1,242 | 569 / 10 / 1,232 | 10 | 1 | 10 | 0 |
+| *The Gambler* | 988 / 0 / 1,225 | 1,003 / 10 / 1,200 | 25 | 15 | 13 | 0 |
+| *The Invisible Man* | 751 / 4 / 1,209 | 814 / 43 / 1,107 | 102 | 63 | 22 | 0 |
+| *The Man Who Was Thursday* | 1,064 / 109 / 1,181 | 1,143 / 157 / 1,054 | 127 | 79 | 30 | 0 |
+
+- **Only open lines change.** Every decision that changed went from `unknown` to a description candidate (1,331 spans, 1,321 of them labelled). No right line is lost in any book. The debug dumps (scenes, model rows, model answers) are identical between the two builds.
+- **Real errors are rare.** PDNC's aliases accept 396 of the 1,321 answers. The other 925 were read one by one, grouped by description and PDNC speaker:
+  - 923 are alias gaps: the tag does describe the speaker, but PDNC lists that person by name only. In *Oliver Twist*, for example, the doctor is Mr. Losberne.
+  - 2 are real errors. One key is the first half of a hyphenated compound. On the other line, PDNC names a different speaker from the one the tag describes.
+  - Real-error precision: 0.998.
+- **Most answers are split voices.** In 912 of the 1,321 answers, the speaker is a named person on the chapter's roster, so the line plays in the description's voice rather than the person's. 776 of these are in *Oliver Twist* (Mr. Losberne, Nancy, Mr. Brownlow, Mrs. Bedwin).
+- **One description can cover several people.** 14 description candidates (13 in *Oliver Twist*, one in *The Man Who Was Thursday*) answer for two or more PDNC speakers in one chapter, on 169 lines. These are mostly `man` (7 of them), `gentleman` and `old gentleman`. For example, one chapter's `old gentleman` is both Mr. Brownlow and Fagin.
+- **A capitalised title can become a description.** In *The Invisible Man*, the title "the Invisible Man" gives the description `man` (25 lines).
+- **Candidates per chapter grow little.** In *Pride and Prejudice* they go from a mean of 48.7 to 51.7 (maximum 84 to 89). That is 179 description candidates over 60 chapters, at most 9 in one chapter. The highest count in one chapter is 27, in *Oliver Twist*.
+
+These counts differ from the 1.8.0 table above for three reasons. That table counted only lines whose speaker is on the roster. It judged with PDNC's listed names only. And it replayed the rules over the dump, while these counts use Cast's decisions. On that table's lines and judge, too, no book loses a right line.
+
+On the owner's Amber book, chapters 2 to 6 were replayed from the phone's inputs on the Mac (CPU). The 1.8.0 replay reproduces the phone byte for byte: its 201 mention sets and its 25,402 candidates. It also gives the phone's own decisions in chapters 2 and 4, and 465 of 475 in chapter 3.
+- 1.9.0 changes 2 of 3,644 decisions, both from `unknown` to a description (`man` in chapter 5, `woman` in chapter 6). The model's best names for these lines are Random and Moire, so both are split voices.
+- In chapter 2, the description candidates `nurse`, `orderly` and `guy` now exist, but all 16 nurse and orderly lines stay `unknown`. Their tags are "she replied" and "he asked", which this rule does not read.
+- Candidates go from 25,402 to 26,044 (642 descriptions). In chapters 2 to 6 they go from 83, 114, 100, 228 and 222 to 86, 118, 112, 236 and 230.
