@@ -1636,6 +1636,35 @@ mod tests {
         assert_eq!(c.candidates.len(), 3);
     }
 
+    #[test]
+    fn a_description_inside_a_name_is_dropped() {
+        // "this Nurse" is the name "Nurse": the description over the same bytes is dropped,
+        // while "the old nurse" in the same block stays.
+        let b = book("Then this Nurse came in, and the old nurse with her.");
+        let s = seg(&b);
+        let found: Vec<(String, String)> =
+            mentions_indexed(&b, &BookIndex::new(&b), &s, Mode::Book, true)
+                .unwrap()
+                .into_iter()
+                .filter(|m| m.kind != "pronoun")
+                .map(|m| (m.kind, m.text))
+                .collect();
+        assert!(
+            found.contains(&("name".into(), "Nurse".into())),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&("description".into(), "old nurse".into())),
+            "{found:?}"
+        );
+        assert!(
+            !found
+                .iter()
+                .any(|(k, t)| k == "description" && t.eq_ignore_ascii_case("nurse")),
+            "{found:?}"
+        );
+    }
+
     // ------------------------------------------------------------ slice-mode name rules
     fn blocks_book(texts: &[&str]) -> ReadingBook {
         let mut b = book("");

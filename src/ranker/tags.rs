@@ -93,8 +93,9 @@ fn description_before() -> &'static Regex {
 
 /// Where the subject of the description tag next to a quote is: in the following narration
 /// (`true`) or the preceding one, and its byte range there. A possessive ("said the doctor's
-/// wife") names someone else, and after the quote, a capitalised "The nurse said nothing." opens a
-/// new sentence, as "She" does. The following narration first, as for [`tag`], and the preceding
+/// wife") names someone else, a capitalised word after the determiner ("said the Invisible Man")
+/// makes it a name (`descriptions::capitalised`), and after the quote, a capitalised "The nurse
+/// said nothing." opens a new sentence, as "She" does. The following narration first, as for [`tag`], and the preceding
 /// one only when the following one holds no speech tag at all: in `“A,” said the nurse. “B,” he
 /// said.` B is his, and a tag that names someone else ("said the doctor's wife") still is B's own.
 fn description_phrase<'a>(
@@ -105,7 +106,8 @@ fn description_phrase<'a>(
         let d = c.name("d1").or_else(|| c.name("d2"))?;
         let possessive = text[d.end()..].starts_with(['\'', '’']);
         let new_sentence = after && d.as_str().starts_with(char::is_uppercase);
-        (!possessive && !new_sentence).then(|| d.range())
+        let name = crate::descriptions::capitalised(d.as_str());
+        (!possessive && !new_sentence && !name).then(|| d.range())
     };
     if let Some(t) = following {
         if let Some(c) = description_after().captures(t) {
@@ -404,6 +406,30 @@ mod description_tests {
         assert_eq!(
             description_subject(None, Some(", said the old  woman.")),
             Some((true, 11..21))
+        );
+    }
+
+    #[test]
+    fn a_capitalised_phrase_is_never_a_description_tag() {
+        // "the Invisible Man" and "the Doctor" are names, not descriptions.
+        assert_eq!(
+            description_tag(None, Some(", said the Invisible Man.")),
+            None
+        );
+        assert_eq!(description_tag(None, Some(", said the Doctor.")), None);
+        assert_eq!(description_tag(Some("The Doctor said: "), None), None);
+        assert_eq!(
+            description_subject(None, Some(", said the Invisible Man.")),
+            None
+        );
+        // A capitalised determiner alone still counts.
+        assert_eq!(
+            description_tag(None, Some(", said the nurse.")),
+            Some("nurse".into())
+        );
+        assert_eq!(
+            description_tag(Some("The nurse said: "), None),
+            Some("nurse".into())
         );
     }
 }

@@ -107,6 +107,17 @@ pub(crate) fn phrase() -> &'static str {
     P.get_or_init(|| format!(r"(?i:{DETERMINER}{MODIFIERS}(?:{})\b)", nouns()))
 }
 
+/// Whether a word after the determiner of a matched description (`phrase`, or [`find`]'s whole
+/// match) starts with a capital: "the Invisible Man" and "the Doctor" are names, which the
+/// case-insensitive pattern would otherwise read as the description `man` or `doctor`. The
+/// determiner itself may be capitalised: "The nurse said:" opens a sentence.
+pub(crate) fn capitalised(phrase: &str) -> bool {
+    phrase
+        .split_whitespace()
+        .skip(1)
+        .any(|w| w.starts_with(char::is_uppercase))
+}
+
 /// A key with each run of whitespace made one space: the PDF's "old  woman" is "old woman".
 pub(crate) fn normal(key: &str) -> String {
     key.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -115,7 +126,8 @@ pub(crate) fn normal(key: &str) -> String {
 /// Each description in `block_text` outside the `dialogue` ranges, as the byte range of its key
 /// words and its key. The range starts at the kept adjective, if any, else at the noun, so the
 /// mention's text is that slice and lowercases to the key. A description is never read across
-/// a dialogue boundary: what a character says ("Call the nurse") describes no speaker.
+/// a dialogue boundary: what a character says ("Call the nurse") describes no speaker. A
+/// capitalised phrase ([`capitalised`]) is never one.
 pub(crate) fn find(block_text: &str, dialogue: &[Range]) -> Vec<(Range, String)> {
     let mut quotes: Vec<&Range> = dialogue.iter().collect();
     quotes.sort_by_key(|r| r.start);
@@ -136,6 +148,9 @@ pub(crate) fn find(block_text: &str, dialogue: &[Range]) -> Vec<(Range, String)>
             continue;
         };
         for c in pattern().captures_iter(text) {
+            if capitalised(c.get(0).unwrap().as_str()) {
+                continue;
+            }
             let mods = c.name("mods").unwrap();
             let noun = c.name("noun").unwrap();
             // Only the word right before the noun, written without a comma, can be kept.
@@ -216,5 +231,19 @@ mod tests {
         assert_eq!(found[0].1, "guy");
         assert_eq!(&text[found[0].0.start..found[0].0.end], "guy");
         assert_eq!(key("a  beefy  guy"), Some("guy".into()));
+    }
+
+    #[test]
+    fn no_description_from_a_capitalised_phrase() {
+        assert!(find("Then the Invisible Man came in.", &[]).is_empty());
+        assert!(find("At last the Doctor came in.", &[]).is_empty());
+        assert_eq!(key("the Invisible Man"), None);
+        let text = "Then the old nurse came in.";
+        let found = find(text, &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, "old nurse");
+        assert_eq!(&text[found[0].0.start..found[0].0.end], "old nurse");
+        // A capitalised determiner opens the sentence; the description stands.
+        assert_eq!(key("The nurse"), Some("nurse".into()));
     }
 }

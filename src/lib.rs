@@ -24,6 +24,7 @@ pub use ranker::htp as ranker_htp;
 pub use ranker::{model_refs as ranker_model_refs, unload_model as unload_ranker_model};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 pub use store::ExecutionContext;
@@ -1189,7 +1190,7 @@ fn run_with_inputs(
             // only the ranker's description tag ("said the nurse") reads the whole cast.
             let named = (!slice).then(|| name_candidates(&candidates, &sets));
             let whole_cast = &candidates;
-            let candidates = named.as_ref().unwrap_or(&candidates);
+            let candidates = named.as_deref().unwrap_or(&candidates);
             let scoped = chapter_candidates(candidates, &sets, &p.reading_book, &seg.chapter_id);
             let mut decisions = if ranker {
                 if slice {
@@ -1691,8 +1692,12 @@ fn validated_mentions(
     Ok(Arc::new(mentions))
 }
 /// `cast` without its version-1 description candidates: those whose evidence is not all names.
-/// Before descriptions, no other version-1 candidate was valid.
-fn name_candidates(cast: &Candidates, sets: &HashMap<ArtifactRef, Arc<Mentions>>) -> Candidates {
+/// Before descriptions, no other version-1 candidate was valid. Borrowed when it has none, as
+/// every cast without description mentions has none.
+fn name_candidates<'a>(
+    cast: &'a Candidates,
+    sets: &HashMap<ArtifactRef, Arc<Mentions>>,
+) -> Cow<'a, Candidates> {
     let described: HashSet<(&str, &str)> = sets
         .iter()
         .flat_map(|(r, set)| {
@@ -1702,15 +1707,17 @@ fn name_candidates(cast: &Candidates, sets: &HashMap<ArtifactRef, Arc<Mentions>>
                 .map(move |m| (r.sha256.as_str(), m.mention_id.as_str()))
         })
         .collect();
-    let mut out = cast.clone();
-    if !described.is_empty() {
-        out.candidates.retain(|c| {
-            !c.evidence
-                .iter()
-                .any(|e| described.contains(&(e.mentions.sha256.as_str(), e.mention_id.as_str())))
-        });
+    let is_description = |c: &Candidate| {
+        c.evidence
+            .iter()
+            .any(|e| described.contains(&(e.mentions.sha256.as_str(), e.mention_id.as_str())))
+    };
+    if !cast.candidates.iter().any(is_description) {
+        return Cow::Borrowed(cast);
     }
-    out
+    let mut out = cast.clone();
+    out.candidates.retain(|c| !is_description(c));
+    Cow::Owned(out)
 }
 // Only explicit mention evidence scopes a name cluster to a chapter. Identical
 // labels in another chapter are not proof of the same character.
