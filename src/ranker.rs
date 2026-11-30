@@ -450,12 +450,38 @@ fn described_decision(span_id: &str, d: &Described, alternative: Option<(String,
     json!({"span_id":span_id,"speaker_kind":"candidate","candidate_id":d.candidate_id,"confidence":null,"alternatives":alternatives,"evidence":[{"block_id":d.block_id,"range":d.range}]})
 }
 
-/// The one name candidate of the chapter titled with `key`'s last word: a label of two or more
+/// The titles the rule takes: a profession or a rank names one person in a chapter ("the doctor",
+/// "the captain"). A noble style ("the lady", "the old gentleman") does not: it names whoever the
+/// story means, and "Lady Moire" is only one of them.
+const TITLES: [&str; 16] = [
+    "doctor",
+    "surgeon",
+    "captain",
+    "colonel",
+    "major",
+    "general",
+    "lieutenant",
+    "sergeant",
+    "corporal",
+    "admiral",
+    "commander",
+    "inspector",
+    "constable",
+    "professor",
+    "judge",
+    "reverend",
+];
+
+/// The one name candidate of the chapter titled with `key`'s last word, when that word is one of
+/// [`TITLES`]: a label of two or more
 /// words whose first word, lowercased, is that word ("Doctor Losberne" for "doctor"). Two such
 /// candidates, or none, give `None`.
 fn titled_name(key: &str, scoped: &Candidates) -> Option<String> {
     let key = crate::descriptions::normal(key);
     let head = key.split_whitespace().last()?.to_lowercase();
+    if !TITLES.contains(&head.as_str()) {
+        return None;
+    }
     let mut found: Vec<&str> = scoped
         .candidates
         .iter()
@@ -1461,6 +1487,47 @@ mod description_tests {
             d["alternatives"],
             json!([{"candidate_id":"c-bedwin","confidence":0.75}])
         );
+    }
+
+    #[test]
+    fn title_rule_takes_only_professional_and_rank_titles() {
+        // "the lady" with the chapter's only "Lady Moire": a noble style, not a profession, so
+        // the line stays on the description candidate and keeps its alternative.
+        let c = chapter(" said the lady.", &[("lady", true)]);
+        let d = decide_with(
+            &c,
+            0.75,
+            &["Mrs. Bedwin"],
+            &[("c-moire", "Lady Moire"), BEDWIN],
+        )
+        .unwrap();
+        assert_eq!(d["candidate_id"], "c-lady");
+        assert_eq!(
+            d["alternatives"],
+            json!([{"candidate_id":"c-bedwin","confidence":0.75}])
+        );
+        // Every listed title a description can end on moves, any case. (The others, "captain"
+        // among them, are no description noun today: the tagger never gives them a candidate.)
+        let nouns: Vec<&str> = TITLES
+            .iter()
+            .copied()
+            .filter(|t| crate::descriptions::ROLE_NOUNS.contains(t))
+            .collect();
+        assert!(nouns.len() >= 5, "{nouns:?}");
+        for title in nouns {
+            let c = chapter(&format!(" said the {title}."), &[(title, true)]);
+            let name = format!("{} Moire", title.to_uppercase());
+            let d = decide_with(&c, 0.75, &["Mrs. Bedwin"], &[("c-moire", &name), BEDWIN]).unwrap();
+            assert_eq!(d["candidate_id"], "c-moire", "{title}");
+        }
+        // A title not listed does not.
+        for title in ["lady", "gentleman", "king", "mistress", "countess", "duke"] {
+            let c = chapter(&format!(" said the {title}."), &[(title, true)]);
+            let name = format!("{title} Moire");
+            let d = decide_with(&c, 0.75, &["Mrs. Bedwin"], &[("c-moire", &name), BEDWIN])
+                .unwrap_or_else(|| panic!("{title}: no decision"));
+            assert_ne!(d["candidate_id"], "c-moire", "{title}");
+        }
     }
 
     #[test]
