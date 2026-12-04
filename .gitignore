@@ -3,3 +3,4 @@
 *.gguf
 /models/objects/
 /model-store/
+.DS_Store

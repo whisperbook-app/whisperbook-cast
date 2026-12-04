@@ -319,8 +319,9 @@ int wb_gpu_load(wb_gpu *h, const char *dlc, const int *buckets, int nbuckets, in
     if (h->ctx) return fail(h, WB_GPU_E_STATE, "a model is already loaded");
     if (nbuckets < 1 || nbuckets > MAXB) return fail(h, WB_GPU_E_INPUT, "%d buckets", nbuckets);
     for (int k = 0; k < nbuckets; k++)
-        if (buckets[k] <= 0 || (k && buckets[k] <= buckets[k - 1])) return fail(h, WB_GPU_E_INPUT, "buckets not ascending");
-    if (hidden <= 0) return fail(h, WB_GPU_E_INPUT, "hidden size %d", hidden);
+        if (buckets[k] <= 0 || buckets[k] > 16384 || (k && buckets[k] <= buckets[k - 1]))
+            return fail(h, WB_GPU_E_INPUT, "buckets not ascending or out of range");
+    if (hidden <= 0 || hidden > 8192) return fail(h, WB_GPU_E_INPUT, "hidden size %d", hidden);
     if (precision < WB_GPU_FP32 || precision > WB_GPU_STORED)
         return fail(h, WB_GPU_E_INPUT, "precision %d", precision);
     double t0 = now_ms();

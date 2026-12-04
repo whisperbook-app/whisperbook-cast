@@ -68,7 +68,7 @@ impl Store {
                 execution_profile: ExecutionProfile {
                     profile_id: "default".into(),
                     adapter_id: "whisperbook-cast".into(),
-                    adapter_version: "1.0.0".into(),
+                    adapter_version: ADAPTER_VERSION.into(),
                     model_assets: vec![],
                     settings: Default::default(),
                 },

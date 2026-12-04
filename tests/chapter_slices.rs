@@ -436,12 +436,18 @@ fn describe_is_a_conforming_capability_document() {
                 |v: &[String]| v.iter().collect::<std::collections::BTreeSet<_>>().len() == v.len();
             assert!(unique(&entry_features) && unique(&entry_languages));
             // Each entry honours the operation's features, except that the neural one is the
-            // only entry that honours neural attribution.
+            // only entry that honours neural attribution, and speaker-ranker profiles read
+            // whole books only (no chapter slices).
             let neural = entry["profile_id"] == "neural-qwen3-4b-instruct-q4-v3";
+            let npu = entry["profile_id"] == "en-speaker-ranker-v1-htp";
+            let gpu = entry["profile_id"] == "en-speaker-ranker-v1-gpu";
+            let ranker = entry["profile_id"] == "en-speaker-ranker-v1" || npu || gpu;
             for f in &features {
+                let expected =
+                    (f != "offline-neural-attribution" || neural) && (f != FEATURE || !ranker);
                 assert_eq!(
                     entry_features.contains(f),
-                    f != "offline-neural-attribution" || neural,
+                    expected,
                     "{id} {} {f}",
                     entry["profile_id"]
                 );
@@ -449,9 +455,6 @@ fn describe_is_a_conforming_capability_document() {
             // The English speaker ranker pins two assets (graph, tokenizer) on the CPU path,
             // eleven on the NPU path (heads, tokenizer, CPU weights, context binaries) and three
             // on the GPU path (heads, tokenizer, DLC); all read English only.
-            let npu = entry["profile_id"] == "en-speaker-ranker-v1-htp";
-            let gpu = entry["profile_id"] == "en-speaker-ranker-v1-gpu";
-            let ranker = entry["profile_id"] == "en-speaker-ranker-v1" || npu || gpu;
             let assets = if neural {
                 1
             } else if npu {
@@ -474,7 +477,13 @@ fn describe_is_a_conforming_capability_document() {
         }
         identities.sort();
         identities.dedup();
-        assert_eq!(identities.len(), 6, "{id}: entries are distinct tuples");
+        let expected_profiles =
+            4 + usize::from(cfg!(feature = "htp")) + usize::from(cfg!(feature = "gpu"));
+        assert_eq!(
+            identities.len(),
+            expected_profiles,
+            "{id}: entries are distinct tuples"
+        );
     }
     assert_eq!(
         operations,
@@ -567,7 +576,7 @@ fn entry_features_and_language_tags_are_enforced() {
 // ---------------------------------------------------------------- contract examples
 
 fn patched(mut request: Value) -> Invocation {
-    request["request"]["execution_profile"] = json!({"profile_id":"default","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":[],"settings":{}});
+    request["request"]["execution_profile"] = json!({"profile_id":"default","adapter_id":"whisperbook-cast","adapter_version":ADAPTER_VERSION,"model_assets":[],"settings":{}});
     serde_json::from_value(request).unwrap()
 }
 #[test]
@@ -2186,7 +2195,7 @@ fn aref(schema: &str, version: u32, fill: char, byte_length: u64) -> Value {
     json!({"schema_id":schema,"schema_version":version,"sha256":fill.to_string().repeat(64),"media_type":"application/json","byte_length":byte_length})
 }
 fn invocation_of(operation: &str, payload: Value, grants: Vec<Value>, features: &[&str]) -> Value {
-    json!({"execution_id":"exec-1","attempt_id":"att-1","request":{"operation_id":operation,"operation_version":1,"payload":payload,"input_artifacts":grants,"required_features":features,"execution_profile":{"profile_id":"default","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":[],"settings":{}}}})
+    json!({"execution_id":"exec-1","attempt_id":"att-1","request":{"operation_id":operation,"operation_version":1,"payload":payload,"input_artifacts":grants,"required_features":features,"execution_profile":{"profile_id":"default","adapter_id":"whisperbook-cast","adapter_version":ADAPTER_VERSION,"model_assets":[],"settings":{}}}})
 }
 fn answer_to(dir: &std::path::Path, request: &Value) -> Cli {
     run_cli(dir, &serde_json::to_vec(request).unwrap())

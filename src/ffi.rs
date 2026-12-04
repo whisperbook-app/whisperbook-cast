@@ -119,6 +119,10 @@ pub unsafe extern "C" fn wb_cast_probe(request_json: *const c_char) -> *mut c_ch
 /// Releases the process-warm local model; waits for current inference to finish.
 #[no_mangle]
 pub extern "C" fn wb_cast_unload_model() {
-    let _ = crate::unload_neural_model();
-    let _ = crate::unload_ranker_model();
+    let _ = std::panic::catch_unwind(|| {
+        let _ = crate::unload_neural_model();
+    });
+    let _ = std::panic::catch_unwind(|| {
+        let _ = crate::unload_ranker_model();
+    });
 }

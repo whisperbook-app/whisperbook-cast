@@ -216,12 +216,8 @@ pub(crate) fn segment_indexed(
         .find(|c| c.chapter_id == chapter_id)
         .ok_or_else(|| Error::new("invalid_request", "chapter_id not found"))?;
     let mut spans = vec![];
-    let book_tags;
     let tags = match mode {
-        Mode::Book => {
-            book_tags = french_tags();
-            &book_tags
-        }
+        Mode::Book => french_tags(),
         Mode::Slice => slice_french_tags(),
     };
     for bid in &chapter.block_ids {
@@ -444,8 +440,11 @@ fn make_span(b: &Block, start: usize, end: usize, dialogue: bool) -> Span {
 fn name_pattern() -> &'static str {
     r"[\p{Lu}][\p{L}\p{M}'’\-]*(?:[ \t]+[\p{Lu}][\p{L}\p{M}'’\-]*){0,2}"
 }
-fn french_tags() -> Regex {
-    Regex::new(&format!(r"(?:,\s*|[—–]\s*)(?:dit|demanda|répondit|s'écria|ajouta|murmura|cria|souffla|déclara|reprit|disait)\s+(?:{}|il|elle)(?:\s*[,.;!?]|\s*[—–])",name_pattern())).unwrap()
+fn french_tags() -> &'static Regex {
+    static TAGS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    TAGS.get_or_init(|| {
+        Regex::new(&format!(r"(?:,\s*|[—–]\s*)(?:dit|demanda|répondit|s'écria|ajouta|murmura|cria|souffla|déclara|reprit|disait)\s+(?:{}|il|elle)(?:\s*[,.;!?]|\s*[—–])", name_pattern())).unwrap()
+    })
 }
 /// Slice mode: a title written before a name, as (lowercase form, may end with a full stop,
 /// may be written in lowercase). Abbreviations take a full stop only where sentence
@@ -1017,9 +1016,12 @@ pub(crate) fn mentions_indexed(
     mode: Mode,
     descriptions: bool,
 ) -> Result<Vec<Mention>, Error> {
-    let names = Regex::new(name_pattern()).unwrap();
-    let pronouns =
-        Regex::new(r"(?i)\b(?:I|he|she|they|we|you|je|il|elle|ils|elles|nous|vous|tu)\b").unwrap();
+    static NAMES: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static PRONOUNS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| Regex::new(name_pattern()).unwrap());
+    let pronouns = PRONOUNS.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:I|he|she|they|we|you|je|il|elle|ils|elles|nous|vous|tu)\b").unwrap()
+    });
     let mut out = vec![];
     let span_blocks: HashSet<_> = seg.spans.iter().map(|s| s.block_id.as_str()).collect();
     let sources: Vec<&Block> = book

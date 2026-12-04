@@ -198,15 +198,31 @@ impl Bridge {
         precision: Precision,
     ) -> Result<f64, BridgeError> {
         let path = c_path(dlc)?;
-        let b: Vec<c_int> = buckets.iter().map(|&t| t as c_int).collect();
+        let b: Vec<c_int> = buckets
+            .iter()
+            .map(|&t| {
+                c_int::try_from(t).map_err(|_| BridgeError {
+                    kind: Kind::Input,
+                    message: format!("bucket {t} out of c_int range"),
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let nbuckets = c_int::try_from(b.len()).map_err(|_| BridgeError {
+            kind: Kind::Input,
+            message: format!("{} buckets out of c_int range", b.len()),
+        })?;
+        let hidden_c = c_int::try_from(hidden).map_err(|_| BridgeError {
+            kind: Kind::Input,
+            message: format!("hidden size {hidden} out of c_int range"),
+        })?;
         let mut ms = 0.0;
         let rc = unsafe {
             wb_gpu_load(
                 self.raw,
                 path.as_ptr(),
                 b.as_ptr(),
-                b.len() as c_int,
-                hidden as c_int,
+                nbuckets,
+                hidden_c,
                 precision as c_int,
                 &mut ms,
             )
@@ -227,8 +243,8 @@ impl Bridge {
     pub fn bucket_for(&self, n: usize) -> Option<usize> {
         let n = c_int::try_from(n).ok()?;
         match unsafe { wb_gpu_bucket_for(self.raw, n) } {
-            0 => None,
-            t => Some(t as usize),
+            t if t > 0 => usize::try_from(t).ok(),
+            _ => None,
         }
     }
 
@@ -242,7 +258,15 @@ impl Bridge {
         out: &mut [f32],
         hidden: usize,
     ) -> Result<f64, BridgeError> {
-        if ids.len() != t || bias.len() != t || out.len() != t * hidden {
+        let t_c = c_int::try_from(t).map_err(|_| BridgeError {
+            kind: Kind::Input,
+            message: format!("bucket {t} out of c_int range"),
+        })?;
+        let expected = t.checked_mul(hidden).ok_or_else(|| BridgeError {
+            kind: Kind::Input,
+            message: format!("bucket {t} of {hidden} overflows buffer size"),
+        })?;
+        if ids.len() != t || bias.len() != t || out.len() != expected {
             return Err(BridgeError {
                 kind: Kind::Input,
                 message: format!(
@@ -257,7 +281,7 @@ impl Bridge {
         let rc = unsafe {
             wb_gpu_execute(
                 self.raw,
-                t as c_int,
+                t_c,
                 ids.as_ptr(),
                 bias.as_ptr(),
                 out.as_mut_ptr(),

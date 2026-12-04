@@ -78,7 +78,7 @@ impl Fixture {
                 execution_profile: ExecutionProfile {
                     profile_id: "default".into(),
                     adapter_id: "whisperbook-cast".into(),
-                    adapter_version: "1.0.0".into(),
+                    adapter_version: ADAPTER_VERSION.into(),
                     model_assets: vec![],
                     settings: Default::default(),
                 },
@@ -401,7 +401,7 @@ fn npu_ranker_profile_is_pinned_and_unsupported_without_the_htp_feature() {
         json!({"reading_book":f.reading,"segmentation":s}),
     );
     let (c, _) = f.call("cast.reconcile", json!({"mention_sets":[m]}));
-    let profile = describe()["operations"]
+    let advertised = describe()["operations"]
         .as_array()
         .unwrap()
         .iter()
@@ -410,10 +410,20 @@ fn npu_ranker_profile_is_pinned_and_unsupported_without_the_htp_feature() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|p| p["profile_id"] == "en-speaker-ranker-v1-htp")
+        .any(|p| p["profile_id"] == "en-speaker-ranker-v1-htp");
+    assert_eq!(advertised, cfg!(feature = "htp"));
+    let manifest: Value =
+        serde_json::from_str(include_str!("../models/en-speaker-ranker-v1.json")).unwrap();
+    let assets: Vec<ArtifactRef> = manifest["paths"]["htp"]["model_assets"]
+        .as_array()
         .unwrap()
-        .clone();
-    let assets: Vec<ArtifactRef> = serde_json::from_value(profile["model_assets"].clone()).unwrap();
+        .iter()
+        .map(|a| {
+            let mut a = a.clone();
+            a.as_object_mut().unwrap().remove("name");
+            serde_json::from_value(a).unwrap()
+        })
+        .collect();
     let mut inv = f.inv(
         "cast.attribute",
         json!({"reading_book":f.reading,"segmentation":s,"cast_candidates":c}),
@@ -466,7 +476,7 @@ fn gpu_ranker_profile_is_pinned_and_unsupported_without_the_gpu_feature() {
         json!({"reading_book":f.reading,"segmentation":s}),
     );
     let (c, _) = f.call("cast.reconcile", json!({"mention_sets":[m]}));
-    let profile = describe()["operations"]
+    let advertised = describe()["operations"]
         .as_array()
         .unwrap()
         .iter()
@@ -475,10 +485,20 @@ fn gpu_ranker_profile_is_pinned_and_unsupported_without_the_gpu_feature() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|p| p["profile_id"] == "en-speaker-ranker-v1-gpu")
+        .any(|p| p["profile_id"] == "en-speaker-ranker-v1-gpu");
+    assert_eq!(advertised, cfg!(feature = "gpu"));
+    let manifest: Value =
+        serde_json::from_str(include_str!("../models/en-speaker-ranker-v1.json")).unwrap();
+    let assets: Vec<ArtifactRef> = manifest["paths"]["gpu"]["model_assets"]
+        .as_array()
         .unwrap()
-        .clone();
-    let assets: Vec<ArtifactRef> = serde_json::from_value(profile["model_assets"].clone()).unwrap();
+        .iter()
+        .map(|a| {
+            let mut a = a.clone();
+            a.as_object_mut().unwrap().remove("name");
+            serde_json::from_value(a).unwrap()
+        })
+        .collect();
     let mut inv = f.inv(
         "cast.attribute",
         json!({"reading_book":f.reading,"segmentation":s,"cast_candidates":c}),

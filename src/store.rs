@@ -429,7 +429,22 @@ impl ExecutionContext {
                 "artifact length differs from reference or exceeds limit",
             ));
         }
-        let bytes = fs::read(path).map_err(Error::io)?;
+        let mut file = open_nofollow(&path)?;
+        let fd_md = file.metadata().map_err(Error::io)?;
+        if !fd_md.is_file() {
+            return Err(Error::new(
+                "invalid_store",
+                "artifact must be a regular file",
+            ));
+        }
+        if fd_md.len() > self.max_artifact_bytes || fd_md.len() != r.byte_length {
+            return Err(Error::new(
+                "artifact_integrity",
+                "artifact length differs from reference or exceeds limit",
+            ));
+        }
+        let limit = self.max_artifact_bytes.min(r.byte_length);
+        let bytes = read_bounded(&mut file, limit)?;
         #[cfg(test)]
         {
             *TEST_READS
@@ -440,8 +455,8 @@ impl ExecutionContext {
                 .or_default() += 1;
         }
         verify(r, &bytes)?;
-        let before = fingerprint(&md);
-        let after = fs::symlink_metadata(self.root.join("objects").join(&r.sha256))
+        let before = fingerprint(&fd_md);
+        let after = fs::symlink_metadata(&path)
             .ok()
             .and_then(|md| fingerprint(&md));
         // Only a file that was the same before and after the read, and has settled, can be
@@ -451,6 +466,33 @@ impl ExecutionContext {
             bytes,
             before.filter(|file| before == after && settled(file)),
         ))
+    }
+    fn read_existing_object(&self, dest: &Path, expected_len: u64) -> Result<Vec<u8>, Error> {
+        let pre = fs::symlink_metadata(dest).map_err(Error::io)?;
+        if !pre.is_file() || pre.file_type().is_symlink() {
+            return Err(Error::new(
+                "artifact_integrity",
+                "existing object is not the expected regular file",
+            ));
+        }
+        let mut file = open_nofollow(dest).map_err(|e| {
+            if e.code == "invalid_store" {
+                Error::new(
+                    "artifact_integrity",
+                    "existing object is not the expected regular file",
+                )
+            } else {
+                e
+            }
+        })?;
+        let md = file.metadata().map_err(Error::io)?;
+        if !md.is_file() || md.len() != expected_len {
+            return Err(Error::new(
+                "artifact_integrity",
+                "existing object is not the expected regular file",
+            ));
+        }
+        read_bounded(&mut file, self.max_artifact_bytes.min(expected_len))
     }
     pub(crate) fn authorize(&self, r: &ArtifactRef) -> Result<(), Error> {
         self.check()?;
@@ -484,7 +526,23 @@ impl ExecutionContext {
                 "model must be a regular file with pinned byte length",
             ));
         }
-        let mut file = fs::File::open(&path).map_err(Error::io)?;
+        let mut file = open_nofollow(&path).map_err(|e| {
+            if e.code == "invalid_store" {
+                Error::new(
+                    "artifact_integrity",
+                    "model must be a regular file with pinned byte length",
+                )
+            } else {
+                e
+            }
+        })?;
+        let fd_md = file.metadata().map_err(Error::io)?;
+        if !fd_md.is_file() || fd_md.len() != r.byte_length {
+            return Err(Error::new(
+                "artifact_integrity",
+                "model must be a regular file with pinned byte length",
+            ));
+        }
         let mut hash = Sha256::new();
         let mut buffer = vec![0u8; 256 * 1024];
         let mut total = 0u64;
@@ -552,7 +610,7 @@ impl ExecutionContext {
                     "existing object is not the expected regular file",
                 ));
             }
-            verify(&r, &fs::read(&dest).map_err(Error::io)?)?;
+            verify(&r, &self.read_existing_object(&dest, r.byte_length)?)?;
             return Ok(r);
         }
         let tmp = self.root.join("objects").join(format!(
@@ -575,7 +633,7 @@ impl ExecutionContext {
             match install_no_clobber(&tmp, &dest) {
                 Ok(()) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    verify(&r, &fs::read(&dest).map_err(Error::io)?)?
+                    verify(&r, &self.read_existing_object(&dest, r.byte_length)?)?
                 }
                 Err(e) => return Err(Error::io(e)),
             }
@@ -587,6 +645,35 @@ impl ExecutionContext {
         let _ = fs::remove_file(tmp);
         result
     }
+}
+fn open_nofollow(path: &Path) -> Result<fs::File, Error> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return Error::new("invalid_store", "artifact must be a regular file");
+        }
+        Error::io(e)
+    })
+}
+fn read_bounded(file: &mut fs::File, max_bytes: u64) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(Error::io)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(Error::new(
+            "artifact_integrity",
+            "artifact length differs from reference or exceeds limit",
+        ));
+    }
+    Ok(bytes)
 }
 fn validate_ref_shape(r: &ArtifactRef) -> Result<(), Error> {
     if r.sha256.len() != 64

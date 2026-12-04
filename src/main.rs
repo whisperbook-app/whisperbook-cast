@@ -30,7 +30,7 @@ fn main_result() -> Result<(), Box<dyn std::error::Error>> {
     io::stdin()
         .take(MAX_INVOCATION_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    let events = answer(&String::from_utf8_lossy(&bytes), &args[2])?;
+    let events = answer_bytes(bytes, &args[2])?;
     let stdout = io::stdout();
     let mut out = stdout.lock();
     for event in events {
@@ -39,20 +39,43 @@ fn main_result() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+/// Validates framing (4 MiB limit and strict UTF-8) before decoding an invocation.
+fn answer_bytes(bytes: Vec<u8>, store: &str) -> Result<Vec<Event>, Box<dyn std::error::Error>> {
+    if bytes.len() > MAX_INVOCATION_BYTES {
+        let error = Error::new("limit_exceeded", "invocation exceeds 4 MiB limit");
+        let prefix = match std::str::from_utf8(&bytes) {
+            Ok(s) => s,
+            Err(e) => std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or(""),
+        };
+        return match scan_ids(prefix) {
+            Some((execution, attempt)) => Ok(refusal(&execution, &attempt, error)),
+            None => Err(format!("{error}; no execution_id and attempt_id to answer").into()),
+        };
+    }
+    let input = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            let valid_up_to = e.utf8_error().valid_up_to();
+            let error = Error::new(
+                "invalid_input",
+                format!("invocation is not valid UTF-8: {}", e.utf8_error()),
+            );
+            let prefix = std::str::from_utf8(&e.as_bytes()[..valid_up_to]).unwrap_or("");
+            return match scan_ids(prefix) {
+                Some((execution, attempt)) => Ok(refusal(&execution, &attempt, error)),
+                None => Err(format!("{error}; no execution_id and attempt_id to answer").into()),
+            };
+        }
+    };
+    answer(&input, store)
+}
 /// Every request that is readable far enough to carry an execution and an attempt id is
 /// answered with events ending in one terminal event: a request that does not decode, one
 /// over the size limit, a store that cannot be opened and a grant this adapter cannot
 /// read are all `failed`. Only input without ids has nobody to answer, and ends the process.
 fn answer(input: &str, store: &str) -> Result<Vec<Event>, Box<dyn std::error::Error>> {
-    let decoded = if input.len() > MAX_INVOCATION_BYTES {
-        Err(Error::new(
-            "limit_exceeded",
-            "invocation exceeds 4 MiB limit",
-        ))
-    } else {
-        serde_json::from_str::<Invocation>(input)
-            .map_err(|e| Error::new("invalid_request", format!("invalid invocation: {e}")))
-    };
+    let decoded = serde_json::from_str::<Invocation>(input)
+        .map_err(|e| Error::new("invalid_request", format!("invalid invocation: {e}")));
     let invocation = match decoded {
         Ok(invocation) => invocation,
         Err(error) => {

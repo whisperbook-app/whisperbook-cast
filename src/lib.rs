@@ -626,22 +626,35 @@ fn advertised_input_version(operation_id: &str, r: &ArtifactRef) -> bool {
     }
 }
 
+/// Published protocol adapter version. Kept pinned at `"1.0.0"` so persisted books,
+/// `whisperbook-conductor`, and `whisperbook-android` remain compatible until a coordinated
+/// multi-version protocol bump is introduced across all callers.
+pub const ADAPTER_VERSION: &str = "1.0.0";
+
 pub fn describe() -> Value {
     let operations = OPERATIONS.into_iter().map(|operation_id| {
         let output = output_versions(operation_id);
-        let profile = |profile_id: &str, model_assets: Vec<ArtifactRef>| json!({"profile_id":profile_id,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":model_assets,"settings":{},"languages":OPERATION_LANGUAGES,"features":profile_features(operation_id,profile_id)});
+        let profile = |profile_id: &str, model_assets: Vec<ArtifactRef>| json!({"profile_id":profile_id,"adapter_id":"whisperbook-cast","adapter_version":ADAPTER_VERSION,"model_assets":model_assets,"settings":{},"languages":OPERATION_LANGUAGES,"features":profile_features(operation_id,profile_id)});
+        #[allow(unused_mut)]
+        let mut profiles = vec![
+            profile("default", vec![]),
+            profile("rules-en-fr-v1", vec![]),
+            profile(neural::PROFILE, vec![neural::model_ref()]),
+            json!({"profile_id":ranker::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":ADAPTER_VERSION,"model_assets":ranker::model_refs(),"settings":{},"languages":ranker::LANGUAGES,"features":profile_features(operation_id,ranker::PROFILE)}),
+        ];
+        #[cfg(feature = "htp")]
+        profiles.push(json!({"profile_id":ranker::npu::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":ADAPTER_VERSION,"model_assets":ranker::npu::model_refs(),"settings":{},"languages":ranker::LANGUAGES,"features":profile_features(operation_id,ranker::npu::PROFILE)}));
+        #[cfg(feature = "gpu")]
+        profiles.push(json!({"profile_id":ranker::gpu::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":ADAPTER_VERSION,"model_assets":ranker::gpu::model_refs(),"settings":{},"languages":ranker::LANGUAGES,"features":profile_features(operation_id,ranker::gpu::PROFILE)}));
         json!({
             "operation_id":operation_id,"operation_versions":[1],
             "input_schema_versions":input_versions(operation_id).into_iter().map(|(s,v)|json!({"schema_id":format!("whisperbook.{s}"),"versions":v})).collect::<Vec<_>>(),
             "output_schema_versions":[{"schema_id":format!("whisperbook.{}",output.0),"versions":output.1}],
             "features":operation_features(operation_id),"languages":OPERATION_LANGUAGES,"media_types":["application/json"],
-            "profiles":[profile("default",vec![]),profile("rules-en-fr-v1",vec![]),profile(neural::PROFILE,vec![neural::model_ref()]),
-                json!({"profile_id":ranker::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":ranker::model_refs(),"settings":{},"languages":ranker::LANGUAGES,"features":profile_features(operation_id,ranker::PROFILE)}),
-                json!({"profile_id":ranker::npu::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":ranker::npu::model_refs(),"settings":{},"languages":ranker::LANGUAGES,"features":profile_features(operation_id,ranker::npu::PROFILE)}),
-                json!({"profile_id":ranker::gpu::PROFILE,"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","model_assets":ranker::gpu::model_refs(),"settings":{},"languages":ranker::LANGUAGES,"features":profile_features(operation_id,ranker::gpu::PROFILE)})]
+            "profiles":profiles
         })
     }).collect::<Vec<_>>();
-    json!({"wire_version":"1.2.0","adapter_id":"whisperbook-cast","adapter_version":"1.0.0","operations":operations,"diagnostic":false})
+    json!({"wire_version":"1.2.0","adapter_id":"whisperbook-cast","adapter_version":ADAPTER_VERSION,"operations":operations,"diagnostic":false})
 }
 
 /// Features an operation can honour; a required feature outside this list is `unsupported`.
@@ -660,12 +673,14 @@ fn operation_features(operation_id: &str) -> Vec<&'static str> {
     features
 }
 /// The features one profile entry honours: the operation's, except that neural attribution
-/// belongs to the neural entry alone. A host infers support only from this list, and a
-/// request requiring a feature outside it is `unsupported`.
+/// belongs to the neural entry alone and chapter-slice mode is not honoured by the
+/// speaker-ranker profiles (which read whole books only). A host infers support only from
+/// this list, and a request requiring a feature outside it is `unsupported`.
 fn profile_features(operation_id: &str, profile_id: &str) -> Vec<&'static str> {
     operation_features(operation_id)
         .into_iter()
         .filter(|f| *f != NEURAL_FEATURE || profile_id == neural::PROFILE)
+        .filter(|f| *f != CHAPTER_SLICE_FEATURE || !ranker::is_profile(profile_id))
         .collect()
 }
 /// The operations that accept either a whole book or a chapter slice.
@@ -698,7 +713,7 @@ pub fn execute(invocation: &Invocation, context: &ExecutionContext) -> Vec<Event
         Ok((output, observations)) => {
             emit(json!({"type":"artifact","artifact":output}));
             emit(
-                json!({"type":"completed","result":{"input_dependencies":invocation.request.input_artifacts,"output_refs":[output],"coverage":{"status":"partial"},"implementation_provenance":{"adapter_id":"whisperbook-cast","adapter_version":"1.0.0","execution_profile":invocation.request.execution_profile,"diagnostic":false},"quality_observations":quality_observations(&invocation.request, observations)}}),
+                json!({"type":"completed","result":{"input_dependencies":invocation.request.input_artifacts,"output_refs":[output],"coverage":{"status":"partial"},"implementation_provenance":{"adapter_id":"whisperbook-cast","adapter_version":invocation.request.execution_profile.adapter_version,"execution_profile":invocation.request.execution_profile,"diagnostic":false},"quality_observations":quality_observations(&invocation.request, observations)}}),
             );
         }
         Err(error) => {
@@ -972,7 +987,7 @@ fn run_with_inputs(
         return Err(Error::new("unsupported", "neural v2 is retired in adapter 1.0.0; explicitly choose the v3 profile to produce a new proposal. Existing accepted identities are not changed."));
     }
     if p.adapter_id != "whisperbook-cast"
-        || p.adapter_version != "1.0.0"
+        || p.adapter_version != ADAPTER_VERSION
         || (p.profile_id != neural::PROFILE
             && !ranker::is_profile(&p.profile_id)
             && (!p.model_assets.is_empty()
@@ -1036,6 +1051,20 @@ fn run_with_inputs(
             return Err(Error::new(
                 "artifact_access_denied",
                 "ranker model asset is not explicitly granted",
+            ));
+        }
+        #[cfg(not(feature = "htp"))]
+        if p.profile_id == ranker::npu::PROFILE {
+            return Err(Error::new(
+                "unsupported",
+                "en-speaker-ranker-v1-htp requires a build with Cargo feature htp",
+            ));
+        }
+        #[cfg(not(feature = "gpu"))]
+        if p.profile_id == ranker::gpu::PROFILE {
+            return Err(Error::new(
+                "unsupported",
+                "en-speaker-ranker-v1-gpu requires a build with Cargo feature gpu",
             ));
         }
     }
