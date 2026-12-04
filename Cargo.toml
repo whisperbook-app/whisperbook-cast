@@ -1,29 +1,30 @@
 [package]
 name = "whisperbook-cast"
-version = "1.10.1"
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
-description = "Evidence-based EN/FR cast proposals for Whisperbook"
+description = "Evidence-based EN/FR cast proposals for Whisperbook (Contracts v2.0)"
 
 [lib]
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
+whisperbook-wire = { path = "../whisperbook-contracts/rust/whisperbook-wire" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_jcs = "0.1"
-sha2 = "0.10"
 regex = "1"
+unicode-normalization = "0.1.26"
 llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["android-static-stdcxx"] }
-# en-speaker-ranker-v1: loads the ONNX Runtime library the app ships (1.28.2, C API 28) at run time.
+# en-speaker-ranker-v2: loads the ONNX Runtime library the app ships (1.28.2, C API 28) at run time.
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-28"] }
 
 [features]
-# The NPU path (en-speaker-ranker-v1-htp): compiles src/ranker/htp/bridge.c against a QAIRT SDK's QNN headers
-# (QNN_SDK_ROOT), for aarch64-linux-android only. Nothing from the SDK is linked or copied.
+# Proprietary QAIRT acceleration paths (ADR 0024: disabled by default in the core MIT build;
+# enabled only when building the optional `com.whisperbook.plugin.qairt` plugin APK).
+qairt = ["htp", "gpu"]
+# The NPU path (en-speaker-ranker-v2-htp): compiles src/ranker/htp/bridge.c against QNN headers.
 htp = []
-# The GPU path (en-speaker-ranker-v1-gpu): compiles src/ranker/adreno/bridge.c against a QAIRT SDK's QNN headers
-# (QNN_SDK_ROOT), for aarch64-linux-android only. Nothing from the SDK is linked or copied.
+# The GPU path (en-speaker-ranker-v2-gpu): compiles src/ranker/adreno/bridge.c against QNN headers.
 gpu = []
 
 [build-dependencies]

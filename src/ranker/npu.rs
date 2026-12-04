@@ -1,4 +1,4 @@
-//! `en-speaker-ranker-v1-htp`: the same ranker, rules first, with the model's encoder on the Hexagon v73 HTP (the C
+//! `en-speaker-ranker-v2-htp`: the same ranker, rules first, with the model's encoder on the Hexagon v73 HTP (the C
 //! core in `htp/bridge.c`, Cargo feature `htp`) and its heads (`heads.onnx`) on ONNX Runtime. It is
 //! whisperbook-speaker-model's phase-2 fix 1: W8A16 branch graphs in three buckets (1,024, 1,536 and 2,048 tokens),
 //! the residual stream in fp32 on the CPU. Its answers differ from the CPU path's on about 1% of lines, so it has its
@@ -7,7 +7,7 @@
 //! The profile is listed on every build. Without the `htp` feature it is `unsupported`; Cast never falls back to the
 //! CPU path on its own, the host chooses the path.
 //!
-//! **The runtime** is four libraries, which the host ships and names in `<store>/profiles/en-speaker-ranker-v1-htp.json`,
+//! **The runtime** is four libraries, which the host ships and names in `<store>/profiles/en-speaker-ranker-v2-htp.json`,
 //! in the shape Voice reads (`runtime_version`, `library`, `runtime_files[{path, sha256}]`): QAIRT 2.44.0.260225's HTP
 //! backend, stub and skel, because the context binaries run only on that exact runtime, and QAIRT 2.52.0.261104's
 //! `libQnnSystem.so`, which only reads the binaries' graph descriptions and is the one the GPU path needs, so that a
@@ -23,12 +23,11 @@
 #![cfg_attr(not(feature = "htp"), allow(dead_code))]
 
 use crate::{ArtifactRef, Error};
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::io::Read;
 use std::path::{Path, PathBuf};
+use whisperbook_wire::{sha256_reader, ARTIFACT_SCHEMA_VERSION};
 
-pub const PROFILE: &str = "en-speaker-ranker-v1-htp";
+pub const PROFILE: &str = "en-speaker-ranker-v2-htp";
 /// This path's threshold, set on The Age of Innocence for fix 1's phone build; never the CPU path's 0.977.
 pub const THRESHOLD: f64 = 0.974;
 /// The QAIRT runtime the context binaries were built for and run on.
@@ -149,7 +148,7 @@ pub fn model_refs() -> Vec<ArtifactRef> {
         .iter()
         .map(|(_, sha, media, bytes)| ArtifactRef {
             schema_id: "whisperbook.model_asset".into(),
-            schema_version: 1,
+            schema_version: ARTIFACT_SCHEMA_VERSION,
             sha256: (*sha).into(),
             media_type: (*media).into(),
             byte_length: *bytes,
@@ -189,26 +188,17 @@ pub(super) fn file_sha(
     bytes: u64,
     check: &dyn Fn() -> Result<(), Error>,
 ) -> Result<Option<String>, Error> {
-    let mut file = std::fs::File::open(path).map_err(Error::io)?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0u8; 256 * 1024];
-    let mut total = 0u64;
-    loop {
-        check()?;
-        let n = file.read(&mut buffer).map_err(Error::io)?;
-        if n == 0 {
-            break;
-        }
-        total += n as u64;
-        if total > bytes {
-            return Ok(None);
-        }
-        hash.update(&buffer[..n]);
+    check()?;
+    let file = std::fs::File::open(path).map_err(Error::io)?;
+    if file.metadata().map_err(Error::io)?.len() != bytes {
+        return Ok(None);
     }
-    Ok((total == bytes).then(|| format!("{:x}", hash.finalize())))
+    let (sha, total) = sha256_reader(file, bytes).map_err(crate::store::from_wire_error)?;
+    check()?;
+    Ok((total == bytes).then_some(sha))
 }
 
-/// Reads `<store>/profiles/en-speaker-ranker-v1-htp.json` and checks the runtime it names: the four pinned libraries
+/// Reads `<store>/profiles/en-speaker-ranker-v2-htp.json` and checks the runtime it names: the four pinned libraries
 /// (`runtime_version` 2.44.0.260225, the HTP's), absolute paths, regular files, each hashed against Cast's pin; and `adsp`, the process's
 /// `ADSP_LIBRARY_PATH`, must list the folder of the DSP-side library.
 pub(crate) fn runtime(
@@ -580,7 +570,7 @@ mod tests {
     #[test]
     fn the_manifest_states_the_code_pins() {
         let m: serde_json::Value =
-            serde_json::from_str(include_str!("../../models/en-speaker-ranker-v1.json")).unwrap();
+            serde_json::from_str(include_str!("../../models/en-speaker-ranker-v2.json")).unwrap();
         let cpu: Vec<ArtifactRef> =
             serde_json::from_value(m["profile"]["model_assets"].clone()).unwrap();
         assert_eq!(cpu, super::super::model_refs());

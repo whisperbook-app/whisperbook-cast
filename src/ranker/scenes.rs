@@ -7,6 +7,7 @@
 //! `find_mentions` match by hand with the same backtracking.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use unicode_normalization::UnicodeNormalization;
 
 pub(crate) const WINDOW_CHARS: usize = 4000;
 pub(crate) const CONTEXT_BLOCKS: usize = 2;
@@ -49,17 +50,17 @@ fn word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-fn ascii_letter(c: char) -> bool {
-    c.is_ascii_alphabetic()
+fn is_letter(c: char) -> bool {
+    c.is_alphabetic()
 }
 
-/// The end of `[A-Z][a-zA-Z]+\b(?!')` starting at `p`, if it matches there.
+/// The end of a capitalised Unicode name word starting at `p`, not followed by `'`.
 fn capitalised_word(chars: &[char], p: usize) -> Option<usize> {
-    if p >= chars.len() || !chars[p].is_ascii_uppercase() {
+    if p >= chars.len() || !chars[p].is_uppercase() {
         return None;
     }
     let mut e = p + 1;
-    while e < chars.len() && ascii_letter(chars[e]) {
+    while e < chars.len() && is_letter(chars[e]) {
         e += 1;
     }
     // A shorter run cannot end on a word boundary, so only the longest one can match.
@@ -159,12 +160,12 @@ fn titled_full(label: &str) -> bool {
 /// `roster_rules`: how often each word is capitalised mid-sentence,
 /// `(?<=[a-z,;] )([A-Z][a-zA-Z]+)\b(?!')`, over the book's source text.
 pub(crate) fn mid_sentence(book_text: &str) -> HashSet<String> {
-    let chars: Vec<char> = book_text.chars().collect();
+    let chars: Vec<char> = book_text.nfc().collect();
     let mut out = HashSet::new();
     let mut p = 2;
     while p < chars.len() {
         let before = chars[p - 2];
-        if chars[p - 1] == ' ' && (before.is_ascii_lowercase() || before == ',' || before == ';') {
+        if chars[p - 1] == ' ' && (before.is_lowercase() || before == ',' || before == ';') {
             if let Some(end) = capitalised_word(&chars, p) {
                 out.insert(chars[p..end].iter().collect());
                 p = end;
@@ -210,7 +211,7 @@ impl Counter {
         }
         *self.counts.entry(key.to_string()).or_default() += n;
     }
-    fn items(&self) -> Vec<(String, usize)> {
+    pub(crate) fn items(&self) -> Vec<(String, usize)> {
         self.order
             .iter()
             .map(|k| (k.clone(), self.counts[k]))
@@ -257,7 +258,8 @@ pub(crate) fn roster(own: &Counter, previous: &[String]) -> Vec<String> {
 }
 
 pub(crate) fn norm_name(name: &str) -> String {
-    name.replace('.', " ")
+    let nfc: String = name.nfc().collect();
+    nfc.replace('.', " ")
         .to_lowercase()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -265,7 +267,7 @@ pub(crate) fn norm_name(name: &str) -> String {
 }
 
 /// `find_mentions`: every match of each name, a dot optional where the name has one, not inside a
-/// word (`(?<![A-Za-z])…(?![a-z])`), as (name index, start, end) sorted by start then index.
+/// word, as (name index, start, end) sorted by start then index.
 pub(crate) fn find_mentions(names: &[String], text: &str) -> Vec<(usize, usize, usize)> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -276,7 +278,7 @@ pub(crate) fn find_mentions(names: &[String], text: &str) -> Vec<(usize, usize, 
         }
         let mut p = 0;
         while p < chars.len() {
-            if p > 0 && ascii_letter(chars[p - 1]) {
+            if p > 0 && is_letter(chars[p - 1]) {
                 p += 1;
                 continue;
             }
@@ -293,10 +295,10 @@ pub(crate) fn find_mentions(names: &[String], text: &str) -> Vec<(usize, usize, 
 }
 
 /// Matches `pat[k..]` at `p`, each '.' optional and tried present first; the end must not be
-/// followed by a lowercase ASCII letter.
+/// followed by a lowercase letter.
 fn match_name(chars: &[char], p: usize, pat: &[char], k: usize) -> Option<usize> {
     if k == pat.len() {
-        return (p >= chars.len() || !chars[p].is_ascii_lowercase()).then_some(p);
+        return (p >= chars.len() || !chars[p].is_lowercase()).then_some(p);
     }
     if pat[k] == '.' {
         if chars.get(p) == Some(&'.') {

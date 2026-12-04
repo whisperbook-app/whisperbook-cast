@@ -664,6 +664,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "tracing"
 version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -708,6 +714,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
+
+[[package]]
 name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -731,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "whisperbook-cast"
-version = "1.10.1"
+version = "2.0.0"
 dependencies = [
  "cc",
  "libc",
@@ -739,10 +754,23 @@ dependencies = [
  "ort",
  "regex",
  "serde",
+ "serde_json",
+ "tempfile",
+ "unicode-normalization",
+ "whisperbook-wire",
+]
+
+[[package]]
+name = "whisperbook-wire"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "serde",
  "serde_jcs",
  "serde_json",
  "sha2",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]

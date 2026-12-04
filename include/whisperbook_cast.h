@@ -1,28 +1,50 @@
 #ifndef WHISPERBOOK_CAST_H
 #define WHISPERBOOK_CAST_H
+
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Borrowed NUL-terminated UTF-8 inputs. Allocated NDJSON output; NULL for
- * malformed arguments/JSON or store initialization failure. Semantic failures
- * are typed failed events. The caller must free exactly once with wb_cast_free. */
-char *wb_cast_call(const char *store_path, const char *invocation_json);
+
+/* Uniform Contracts v2.0 C ABI (ADR 0023).
+ *
+ * All string arguments and return values are NUL-terminated UTF-8.
+ * Every returned pointer is library-allocated and must be freed exactly once
+ * with `wb_cast_free`.
+ *
+ * `wb_cast_call` and `wb_cast_call_with_events` return a JSON array of
+ * Contracts v2.0 Event objects ending with a terminal event (`completed`,
+ * `failed`, or `cancelled`), even on pre-execution parse failures or panics.
+ */
+
+typedef void (*wb_cast_event_cb)(const char *event_json, void *user_data);
+typedef bool (*wb_cast_cancel_cb)(void *user_data);
+
+char *wb_cast_describe(void);
+
+char *wb_cast_call(const char *invocation_json, const char *store_path);
+
+char *wb_cast_call_with_events(
+    const char *invocation_json,
+    const char *store_path,
+    wb_cast_event_cb event_cb,
+    wb_cast_cancel_cb cancel_cb,
+    void *user_data);
+
 void wb_cast_free(char *value);
-/* Releases the process-warm model after any active call completes. */
+
+/* Releases process-warm models after any active call completes. */
 void wb_cast_unload_model(void);
-/* Fills this process's caches for a coming cast.reconcile and writes nothing.
- * request_json is {"operation_id":"cast.reconcile","payload":{...}}. Allocated
- * JSON answer, {"ok":true,...} or {"ok":false,"error":{...}}, to free with
- * wb_cast_free; NULL only for a NULL or non-UTF-8 argument. */
+
+/* Pre-warms process caches for a coming cast.reconcile; writes nothing. */
 char *wb_cast_warm(const char *store_path, const char *request_json);
-/* Times one of the quick estimate's probes (a one-layer slice of the English
- * speaker ranker) on the CPU or, in a build with the GPU path, the GPU; reads
- * no store and writes nothing. request_json is {"path":"cpu"|"gpu","graph":
- * "<absolute path>","seed":n,...}. Allocated JSON answer, {"ok":true,...} or
- * {"ok":false,"error":{...}}, to free with wb_cast_free; NULL only for a NULL
- * or non-UTF-8 argument. */
+
+/* Times one hardware calibration probe on CPU or (under feature `gpu`) GPU. */
 char *wb_cast_probe(const char *request_json);
+
 #ifdef __cplusplus
 }
 #endif
+
 #endif

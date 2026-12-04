@@ -10,6 +10,7 @@
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
+use unicode_normalization::{char::canonical_combining_class, UnicodeNormalization};
 
 /// One encoded sequence: token ids and, per token, its character range in the input (`(0, 0)` for
 /// `[CLS]` and `[SEP]`), as `return_offsets_mapping` gives them in Python.
@@ -64,6 +65,7 @@ fn bytes_to_unicode() -> [char; 256] {
 /// True when NFC certainly leaves `text` unchanged: no combining marks, no Hangul, no CJK
 /// compatibility ideographs and none of the characters below U+2200 that NFC replaces. Text that
 /// fails this check may still be NFC; the caller treats it as not encodable.
+#[cfg(test)]
 pub fn surely_nfc(text: &str) -> bool {
     text.chars().all(|c| {
         let u = c as u32;
@@ -80,6 +82,61 @@ pub fn surely_nfc(text: &str) -> bool {
             | 0x2000 | 0x2001 | 0x2126 | 0x212A | 0x212B | 0x2329 | 0x232A);
         !combining && !singleton
     })
+}
+
+/// Normalize text to NFC (mapping PDF quad spaces U+2000..=U+200A to ASCII space) while
+/// preserving a character-index map back to the original input string so span/mention offsets
+/// remain exact even when combining marks are composed.
+fn normalize_with_char_map(text: &str) -> (Vec<char>, Vec<(usize, usize)>) {
+    let mut norm_chars = Vec::with_capacity(text.len());
+    let mut map: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    let mut cluster = String::new();
+    let mut cluster_start = 0usize;
+    let mut cluster_end = 0usize;
+
+    let flush = |cluster: &mut String,
+                 start: usize,
+                 end: usize,
+                 norm_chars: &mut Vec<char>,
+                 map: &mut Vec<(usize, usize)>| {
+        if cluster.is_empty() {
+            return;
+        }
+        for nc in cluster.nfc() {
+            norm_chars.push(nc);
+            map.push((start, end));
+        }
+        cluster.clear();
+    };
+
+    for (orig_idx, raw_c) in text.chars().enumerate() {
+        let c = match raw_c {
+            '\u{2000}'..='\u{200A}' => ' ',
+            other => other,
+        };
+        if cluster.is_empty() {
+            cluster_start = orig_idx;
+        } else if canonical_combining_class(c) == 0 {
+            flush(
+                &mut cluster,
+                cluster_start,
+                cluster_end,
+                &mut norm_chars,
+                &mut map,
+            );
+            cluster_start = orig_idx;
+        }
+        cluster.push(c);
+        cluster_end = orig_idx + 1;
+    }
+    flush(
+        &mut cluster,
+        cluster_start,
+        cluster_end,
+        &mut norm_chars,
+        &mut map,
+    );
+    (norm_chars, map)
 }
 
 impl Tokenizer {
@@ -181,14 +238,11 @@ impl Tokenizer {
         })
     }
 
-    /// Encodes `text` as `tokenizer(text, truncation=True, max_length=max_len)` does in Python.
+    /// Encodes `text` as `tokenizer(text, truncation=True, max_length=max_len)` does in Python,
+    /// applying full NFC normalization + PDF quad-space cleanup while mapping token offsets back
+    /// to original input character coordinates.
     pub fn encode(&self, text: &str, max_len: usize) -> Result<Encoding, TokenizerError> {
-        if !surely_nfc(text) {
-            return Err(bad(
-                "text holds characters that NFC normalisation might change",
-            ));
-        }
-        let chars: Vec<char> = text.chars().collect();
+        let (chars, char_map) = normalize_with_char_map(text);
         let mut ids = vec![self.cls];
         let mut offsets = vec![(0, 0)];
         let mut start = 0;
@@ -222,6 +276,15 @@ impl Tokenizer {
         }
         ids.push(self.sep);
         offsets.push((0, 0));
+        // Map normalized char offsets back to original character positions.
+        for (a, b) in &mut offsets {
+            if *b > *a {
+                let orig_start = char_map.get(*a).map_or(*a, |m| m.0);
+                let orig_end = char_map.get(*b - 1).map_or(*b, |m| m.1);
+                *a = orig_start;
+                *b = orig_end;
+            }
+        }
         Ok(Encoding { ids, offsets })
     }
 
@@ -260,10 +323,15 @@ impl Tokenizer {
         offsets: &mut Vec<(usize, usize)>,
     ) {
         let piece: String = chars[from..to].iter().collect();
+        // Track running char offset in O(L) instead of re-counting `piece[..a].chars()` (O(L^2)).
+        let mut byte_cursor = 0usize;
+        let mut char_cursor = from;
         for (a, b) in self.pieces(&piece) {
-            // a and b are byte offsets in `piece`; convert to characters of the whole text.
-            let ca = from + piece[..a].chars().count();
-            self.bpe_word(&piece[a..b], ca, ids, offsets);
+            if a > byte_cursor {
+                char_cursor += piece[byte_cursor..a].chars().count();
+                byte_cursor = a;
+            }
+            self.bpe_word(&piece[a..b], char_cursor, ids, offsets);
         }
     }
 

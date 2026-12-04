@@ -195,7 +195,7 @@ fn cpu(request: &Request) -> Result<Report, Error> {
     use ort::value::{DynValue, Tensor, TensorElementType, ValueType};
     crate::ranker::runtime()?;
     let started = Instant::now();
-    let mut session = crate::ranker::cpu_session_builder()?
+    let mut session = crate::ranker::cpu_session_builder(crate::ranker::THREADS)?
         .commit_from_file(&request.graph)
         .map_err(model_error)?;
     let load_ms = elapsed(started);

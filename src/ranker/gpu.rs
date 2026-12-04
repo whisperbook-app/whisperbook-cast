@@ -1,4 +1,4 @@
-//! `en-speaker-ranker-v1-gpu`: the same ranker, rules first, with the model's encoder on the Adreno GPU (the C core in
+//! `en-speaker-ranker-v2-gpu`: the same ranker, rules first, with the model's encoder on the Adreno GPU (the C core in
 //! `adreno/bridge.c`, Cargo feature `gpu`) and its heads (`heads.onnx`, the NPU pack's) on ONNX Runtime.
 //!
 //! The encoder is v3's, unquantised: one DLC holds a graph per bucket (1,024, 1,536 and 2,048 tokens) with fp16 weights
@@ -11,13 +11,13 @@
 //! another path on its own, the host chooses the path.
 //!
 //! **The runtime** is QAIRT 2.52.0.261104's `libQnnGpu.so` and `libQnnSystem.so`, which composes the DLC, which the
-//! host ships and names in `<store>/profiles/en-speaker-ranker-v1-gpu.json`, in the shape Voice reads
+//! host ships and names in `<store>/profiles/en-speaker-ranker-v2-gpu.json`, in the shape Voice reads
 //! (`runtime_version`, `library`, `runtime_files[{path, sha256}]`). Cast checks both against its pins, then QNN's build
 //! id. QAIRT 2.44's System library cannot read a DLC written by 2.52 (QNN error 1002 on the phone); the NPU path pins
 //! the same 2.52 System library, so a host ships one.
 //!
 //! **Kernels:** the GPU builds its kernels when the graphs are finalized. QNN keeps them in
-//! `<store>/cache/en-speaker-ranker-v1-gpu/kernels/` when the graphs are freed and reads them back the next time; on a
+//! `<store>/cache/en-speaker-ranker-v2-gpu/kernels/` when the graphs are freed and reads them back the next time; on a
 //! first load, with no kernels kept yet, Cast frees the graphs and loads them again at once, so later processes start
 //! from the kept kernels.
 //!
@@ -31,7 +31,7 @@ use crate::{ArtifactRef, Error};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-pub const PROFILE: &str = "en-speaker-ranker-v1-gpu";
+pub const PROFILE: &str = "en-speaker-ranker-v2-gpu";
 /// This path's threshold, the CPU path's: fp16 on the GPU kept its answers (to be confirmed on this pack's phone run).
 pub const THRESHOLD: f64 = 0.977;
 /// The QAIRT runtime of the GPU backend the pack was converted with and measured on.
@@ -86,7 +86,7 @@ pub fn model_refs() -> Vec<ArtifactRef> {
         .iter()
         .map(|(_, sha, media, bytes)| ArtifactRef {
             schema_id: "whisperbook.model_asset".into(),
-            schema_version: 1,
+            schema_version: whisperbook_wire::ARTIFACT_SCHEMA_VERSION,
             sha256: (*sha).into(),
             media_type: (*media).into(),
             byte_length: *bytes,
@@ -103,7 +103,7 @@ pub(crate) struct Runtime {
     pub system_build: &'static str,
 }
 
-/// Reads `<store>/profiles/en-speaker-ranker-v1-gpu.json` and checks the runtime it names: QAIRT 2.52.0.261104's
+/// Reads `<store>/profiles/en-speaker-ranker-v2-gpu.json` and checks the runtime it names: QAIRT 2.52.0.261104's
 /// `libQnnGpu.so` and one of the pinned `libQnnSystem.so`, absolute paths, regular files, each hashed against Cast's pin.
 pub(crate) fn runtime(
     store: &Path,
@@ -516,7 +516,7 @@ mod tests {
     #[test]
     fn the_manifest_states_the_code_pins() {
         let m: serde_json::Value =
-            serde_json::from_str(include_str!("../../models/en-speaker-ranker-v1.json")).unwrap();
+            serde_json::from_str(include_str!("../../models/en-speaker-ranker-v2.json")).unwrap();
         let gpu = &m["paths"]["gpu"];
         assert_eq!(gpu["profile_id"], PROFILE);
         assert_eq!(gpu["threshold"], THRESHOLD);
@@ -672,7 +672,7 @@ mod tests {
         assert!(kernels_kept(dir.path()));
         assert_eq!(
             kernel_dir(Path::new("/s")),
-            Path::new("/s/cache/en-speaker-ranker-v1-gpu/kernels")
+            Path::new("/s/cache/en-speaker-ranker-v2-gpu/kernels")
         );
     }
 }

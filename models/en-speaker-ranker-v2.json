@@ -1,13 +1,13 @@
 {
   "profile": {
-    "profile_id": "en-speaker-ranker-v1",
+    "profile_id": "en-speaker-ranker-v2",
     "adapter_id": "whisperbook-cast",
-    "adapter_version": "1.0.0",
+    "adapter_version": "2.0.0",
     "model_assets": [
-      {"schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "2168a69e5267283c0bea760a79fad98686d74f07542eb4719d4348dbd6062b04", "media_type": "application/vnd.onnx", "byte_length": 603161133},
-      {"schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "9fd55248d51d33976b324fc11592e28071da7d41e0e9401dfb7082e30574b7b1", "media_type": "application/json", "byte_length": 2132967}
+      {"schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "2168a69e5267283c0bea760a79fad98686d74f07542eb4719d4348dbd6062b04", "media_type": "application/vnd.onnx", "byte_length": 603161133},
+      {"schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "9fd55248d51d33976b324fc11592e28071da7d41e0e9401dfb7082e30574b7b1", "media_type": "application/json", "byte_length": 2132967}
     ],
-    "settings": {}
+    "semantic_settings": {}
   },
   "source": {
     "repository": "whisperbook-speaker-model",
@@ -28,40 +28,40 @@
     "features": ["std", "load-dynamic", "api-28"],
     "onnx_runtime": "the app's own libonnxruntime.so, 1.28.2 (C API 28), loaded at run time; ORT_DYLIB_PATH overrides the path",
     "intra_op_threads": 4,
-    "tokenizer": "Ettin's byte-level BPE, ported to Rust (src/ranker/tokenizer.rs); ids and offsets equal to the Python tokenizer on 2,657 scenes; no NFC (scenes NFC might change are skipped with an observation)",
+    "tokenizer": "Ettin's byte-level BPE, ported to Rust (src/ranker/tokenizer.rs) with Unicode NFC normalization and exact original-byte offset mapping (including PDF U+2000..=U+200A spaces)",
     "max_tokens_per_scene": 2048,
     "window_characters": 4000,
     "context_blocks": 2,
     "max_roster": 40,
-    "order": "rules first (Cast's rule answer when one of its candidate's labels is in the roster), then the model's best name at the threshold, else unknown",
+    "order": "rules first (explicit rule answer always stands), then the model's best name at the threshold, else unknown with top-K alternatives and pronoun gender_hint",
     "name_to_candidate": "the candidate whose labels hold the name, else for a titled name its untitled form, else its last word; chapter candidates first, then the book's; unique matches only",
-    "mode": "whole book only; chapter slices are unsupported (the roster needs the source text and the previous chapter)",
+    "mode": "chapter_slice v2 natively; context chapter slices supply cross-chapter mid-sentence capitalization and previous-chapter roster",
     "languages": ["en", "en-US", "en-GB"]
   },
   "paths": {
-    "cpu": {"profile_id": "en-speaker-ranker-v1", "graph": "fp32 ONNX", "threshold": 0.977, "threshold_source": "v3's own, set on The Age of Innocence at 95% open-line precision"},
+    "cpu": {"profile_id": "en-speaker-ranker-v2", "graph": "fp32 ONNX", "threshold": 0.977, "threshold_source": "v3's own, set on The Age of Innocence at 95% open-line precision"},
     "htp": {
-      "profile_id": "en-speaker-ranker-v1-htp",
+      "profile_id": "en-speaker-ranker-v2-htp",
       "graph": "fix 1: the encoder's 22 attention and 22 MLP graphs per bucket (1,024, 1,536 and 2,048 tokens), W8A16 with percentile weights, as QNN context binaries for the Hexagon v73 HTP (QAIRT 2.44.0.260225); the embedding, norms and residual stream in fp32 on the CPU (src/ranker/htp/bridge.c, Cargo feature htp); then heads.onnx through ONNX Runtime",
       "threshold": 0.974,
       "threshold_source": "set on The Age of Innocence for fix 1's phone build",
       "model_assets": [
-        {"name": "heads.onnx", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "e2f5a8a104be6d653bba6e9c9cc629a8b9d6e5f39fccf8a629fe95ca85a0c3fd", "media_type": "application/vnd.onnx", "byte_length": 6589713},
-        {"name": "tokenizer.json (the cpu path's)", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "9fd55248d51d33976b324fc11592e28071da7d41e0e9401dfb7082e30574b7b1", "media_type": "application/json", "byte_length": 2132967},
-        {"name": "manifest.txt", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "a727af52b1d3405d5c86bb9edbc6e25ec2e6c368f6908e6b3d71d13283e8c2e3", "media_type": "text/plain", "byte_length": 257},
-        {"name": "emb.f32", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "2a3da5b03931c97120fe331c0d027f860a35a5a8538e3dc7b10d927931d96a20", "media_type": "application/octet-stream", "byte_length": 154730496},
-        {"name": "norms.f32", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "41d04d22d3c57cc246caa50bacefcef85c5d6867757531b5b2a5e68dd1084704", "media_type": "application/octet-stream", "byte_length": 138240},
-        {"name": "branches_T1024.bin", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "3bc9fbe80b7d90e6b2a93deb7104e0ae523042179617a7579c4cf5c0bf47d8f7", "media_type": "application/octet-stream", "byte_length": 127102976},
-        {"name": "branches_T1536.bin", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "984a3b3016ed5df62ce36f879f87553b0086ec736e4a064884230ef4a699bcdc", "media_type": "application/octet-stream", "byte_length": 147107840},
-        {"name": "branches_T2048_p0.bin", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "1bb56258f409f541e04cfe68cd8b266e2ec00ac081a3d180131255f6ca3fc5d4", "media_type": "application/octet-stream", "byte_length": 34373632},
-        {"name": "branches_T2048_p1.bin", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "796af37f695cc4bdf80cbe260c5a92b8c80808b7989bc2c86bc5920f5e697de9", "media_type": "application/octet-stream", "byte_length": 41271296},
-        {"name": "branches_T2048_p2.bin", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "f77f2fc2fca131b5b6fed1a17262e0df7ba00aa6e4eaa243d7c6e2a36773a7f9", "media_type": "application/octet-stream", "byte_length": 34476032},
-        {"name": "branches_T2048_p3.bin", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "baafbff528126e7593ed35ecdcedacef98dfecb95808d9b48b5b292d1351489e", "media_type": "application/octet-stream", "byte_length": 41197568}
+        {"name": "heads.onnx", "schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "e2f5a8a104be6d653bba6e9c9cc629a8b9d6e5f39fccf8a629fe95ca85a0c3fd", "media_type": "application/vnd.onnx", "byte_length": 6589713},
+        {"name": "tokenizer.json (the cpu path's)", "schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "9fd55248d51d33976b324fc11592e28071da7d41e0e9401dfb7082e30574b7b1", "media_type": "application/json", "byte_length": 2132967},
+        {"name": "manifest.txt", "schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "a727af52b1d3405d5c86bb9edbc6e25ec2e6c368f6908e6b3d71d13283e8c2e3", "media_type": "text/plain", "byte_length": 257},
+        {"name": "emb.f32", "schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "2a3da5b03931c97120fe331c0d027f860a35a5a8538e3dc7b10d927931d96a20", "media_type": "application/octet-stream", "byte_length": 154730496},
+        {"name": "norms.f32", "schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "41d04d22d3c57cc246caa50bacefcef85c5d6867757531b5b2a5e68dd1084704", "media_type": "application/octet-stream", "byte_length": 138240},
+        {"name": "branches_T1024.bin", "schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "3bc9fbe80b7d90e6b2a93deb7104e0ae523042179617a7579c4cf5c0bf47d8f7", "media_type": "application/octet-stream", "byte_length": 127102976},
+        {"name": "branches_T1536.bin", "schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "984a3b3016ed5df62ce36f879f87553b0086ec736e4a064884230ef4a699bcdc", "media_type": "application/octet-stream", "byte_length": 147107840},
+        {"name": "branches_T2048_p0.bin", "schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "1bb56258f409f541e04cfe68cd8b266e2ec00ac081a3d180131255f6ca3fc5d4", "media_type": "application/octet-stream", "byte_length": 34373632},
+        {"name": "branches_T2048_p1.bin", "schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "796af37f695cc4bdf80cbe260c5a92b8c80808b7989bc2c86bc5920f5e697de9", "media_type": "application/octet-stream", "byte_length": 41271296},
+        {"name": "branches_T2048_p2.bin", "schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "f77f2fc2fca131b5b6fed1a17262e0df7ba00aa6e4eaa243d7c6e2a36773a7f9", "media_type": "application/octet-stream", "byte_length": 34476032},
+        {"name": "branches_T2048_p3.bin", "schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "baafbff528126e7593ed35ecdcedacef98dfecb95808d9b48b5b292d1351489e", "media_type": "application/octet-stream", "byte_length": 41197568}
       ],
       "model_assets_note": "in the profile's model_assets without the name fields, in this order; 589,121,017 bytes in all",
       "runtime": {
         "qairt": "2.44.0.260225's HTP backend, stub and skel, and 2.52.0.261104's libQnnSystem.so (the gpu path's; it only reads the context binaries' graph descriptions, and gave 2.44's logits on the phone), shipped by the host, never by Cast; Cast checks QNN's build id and the HTP architecture (v73)",
-        "config": "<store>/profiles/en-speaker-ranker-v1-htp.json: {runtime_version: \"2.44.0.260225\", library: <absolute path of libQnnHtp.so>, runtime_files: [{path, sha256}] for exactly the four libraries below}",
+        "config": "<store>/profiles/en-speaker-ranker-v2-htp.json: {runtime_version: \"2.44.0.260225\", library: <absolute path of libQnnHtp.so>, runtime_files: [{path, sha256}] for exactly the four libraries below}",
         "libraries": [
           {"name": "libQnnHtp.so", "sha256": "090e993822564851eab1405aff171643b21e644e3f696c95c96f2732aaed813a", "byte_length": 2778176},
           {"name": "libQnnSystem.so", "qairt": "2.52.0.261104", "sha256": "a727710c45e3c8d92e555475c2476a7d68c5470a06103a2a32971632c2b88dff", "byte_length": 4225544},
@@ -73,32 +73,32 @@
         "power": "the burst vote (DCVS off, maximum corners, RPC polling) is held only while a call's scenes run",
         "errors": "no runtime config, another QAIRT version, ADSP_LIBRARY_PATH without the folder, not v73, no htp feature: unsupported; a library or asset off its pin, or another QNN build: integrity_failure; the HTP refusing memory: resource_exhausted, retryable; any other QNN or ONNX Runtime error: unavailable (model_inference)"
       },
-      "licence": "QAIRT runtime libraries: Qualcomm AI Stack License (restricted); context binaries built with QAIRT; permissive fallback: the cpu path"
+      "licence": "QAIRT runtime libraries: Qualcomm AI Stack License (restricted); context binaries built with QAIRT; permissive fallback: en-speaker-ranker-v2"
     },
     "gpu": {
-      "profile_id": "en-speaker-ranker-v1-gpu",
+      "profile_id": "en-speaker-ranker-v2-gpu",
       "graph": "v3's encoder unquantised, without its final norm: one DLC (QAIRT 2.52.0.261104's qairt-converter, fp16 weights, key_bias and hidden in fp16, input_ids int32) whose three graphs encoder_T1024, encoder_T1536 and encoder_T2048 share the weights, composed and run in fp16 by QNN's GPU backend (src/ranker/adreno/bridge.c, Cargo feature gpu); then heads.onnx, which applies the final norm, through ONNX Runtime",
       "threshold": 0.977,
       "threshold_source": "the cpu path's: fp16 on the GPU kept its answers on 99.88% of the test novels' lines (qnn-net-run, whisperbook-speaker-model bench/gpu); to be confirmed with this pack on the phone",
       "model_assets": [
-        {"name": "heads.onnx (the htp path's)", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "e2f5a8a104be6d653bba6e9c9cc629a8b9d6e5f39fccf8a629fe95ca85a0c3fd", "media_type": "application/vnd.onnx", "byte_length": 6589713},
-        {"name": "tokenizer.json (the cpu path's)", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "9fd55248d51d33976b324fc11592e28071da7d41e0e9401dfb7082e30574b7b1", "media_type": "application/json", "byte_length": 2132967},
-        {"name": "encoder.dlc", "schema_id": "whisperbook.model_asset", "schema_version": 1, "sha256": "831cfb87821c831357028453aa6cfc8930a03a951f1c8e507252fab34500879c", "media_type": "application/octet-stream", "byte_length": 316589248}
+        {"name": "heads.onnx (the htp path's)", "schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "e2f5a8a104be6d653bba6e9c9cc629a8b9d6e5f39fccf8a629fe95ca85a0c3fd", "media_type": "application/vnd.onnx", "byte_length": 6589713},
+        {"name": "tokenizer.json (the cpu path's)", "schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "9fd55248d51d33976b324fc11592e28071da7d41e0e9401dfb7082e30574b7b1", "media_type": "application/json", "byte_length": 2132967},
+        {"name": "encoder.dlc", "schema_id": "whisperbook.model_asset", "schema_version": 2, "sha256": "831cfb87821c831357028453aa6cfc8930a03a951f1c8e507252fab34500879c", "media_type": "application/octet-stream", "byte_length": 316589248}
       ],
       "model_assets_note": "in the profile's model_assets without the name fields, in this order; 325,311,928 bytes in all",
       "runtime": {
         "qairt": "2.52.0.261104's GPU backend, shipped by the host, never by Cast; Cast checks QNN's build id",
-        "config": "<store>/profiles/en-speaker-ranker-v1-gpu.json: {runtime_version: \"2.52.0.261104\", library: <absolute path of libQnnGpu.so>, runtime_files: [{path, sha256}] for the two libraries below}",
+        "config": "<store>/profiles/en-speaker-ranker-v2-gpu.json: {runtime_version: \"2.52.0.261104\", library: <absolute path of libQnnGpu.so>, runtime_files: [{path, sha256}] for the two libraries below}",
         "libraries": [
           {"name": "libQnnGpu.so", "sha256": "9fa4e72580d73f5c4a46d8f021f68b752d784524c335832edcece6439e22903c", "byte_length": 13124424},
           {"name": "libQnnSystem.so", "sha256": "a727710c45e3c8d92e555475c2476a7d68c5470a06103a2a32971632c2b88dff", "byte_length": 4225544}
         ],
         "system_library": "QAIRT 2.52.0.261104's libQnnSystem.so composes the DLC, the same file the htp path pins; 2.44.0.260225's cannot read a DLC written by 2.52 (QNN error 1002 on the phone)",
-        "kernels": "QNN keeps the built GPU kernels in <store>/cache/en-speaker-ranker-v1-gpu/kernels/ when the graphs are freed; a first load with none kept frees the graphs and loads them again at once",
+        "kernels": "QNN keeps the built GPU kernels in <store>/cache/en-speaker-ranker-v2-gpu/kernels/ when the graphs are freed; a first load with none kept frees the graphs and loads them again at once",
         "memory": "the three buckets' graphs are resident together while the path is warm",
         "errors": "no runtime config, another QAIRT version, no gpu feature, no QNN System API 1.4: unsupported; a library or asset off its pin, or another QNN build: integrity_failure; the GPU refusing memory: resource_exhausted, retryable; a non-finite hidden state (fp16 range exceeded): invalid_model_output; any other QNN or ONNX Runtime error: unavailable (model_inference)"
       },
-      "licence": "QAIRT runtime libraries: Qualcomm AI Stack License (restricted); the DLC converted with QAIRT; permissive fallback: the cpu path"
+      "licence": "QAIRT runtime libraries: Qualcomm AI Stack License (restricted); the DLC converted with QAIRT; permissive fallback: en-speaker-ranker-v2"
     }
   },
   "install": "Store the exact bytes of each path's assets as objects/<sha256> in the host-owned object store and grant every ArtifactRef of the profile used. The htp path also needs the runtime config above. No runtime network or automatic downloads."

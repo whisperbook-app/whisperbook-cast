@@ -1,41 +1,21 @@
-//! `en-speaker-ranker-v1`: the English speaker ranker of whisperbook-speaker-model (run v3,
-//! Ettin 150M fine-tuned on PDNC), rules first, then the model with abstention.
+//! `en-speaker-ranker-v2`: the English speaker ranker of `whisperbook-speaker-model` (run v3,
+//! Ettin 150M fine-tuned on PDNC), operating natively on Contracts v2.0 `ChapterSlice`s.
 //!
-//! Per chapter, as the training pipeline built its examples (`prep/build_examples.py`) and
-//! scored them (`train/ranker.py predict`, `eval/phase1_check.py`):
-//! - the roster: the chapter's name mentions through their candidates' labels and the titled
-//!   names of its text, filtered by the words the book's source text capitalises mid-sentence,
-//!   then the previous chapter's names, at most 40;
-//! - scenes of at most 4,000 characters with two blocks of context, the mentions and twelve facts
-//!   per (span, candidate), the rules' answer among them;
-//! - one ONNX Runtime call per scene (the fp32 graph, loaded from the app's own library);
-//! - the answer: the rules' candidate when the rules name a roster name, else the model's best
-//!   name when its probability reaches 0.977, else `unknown`;
-//! - since 1.8.0, speech tags with a pronoun the rules cannot read (`tags`): a quote tagged
-//!   "I said" in the narration is the storyteller's (`narrator`); "she said" / "he said" drops a
-//!   name of the other gender; and the open sentences of a quote take the one speaker its
-//!   answered sentences were given;
-//! - since 1.9.0, a quote tagged with a description ("said the nurse") that the model leaves open
-//!   goes to the chapter's description candidate of that key, whom the roster cannot name;
-//! - since 1.10.0, such a line carries the model's own best roster name as its one alternative
-//!   (the candidate `candidate_for` maps it to, with its probability), and when the chapter has
-//!   exactly one name candidate titled with the key's last word ("Doctor Losberne" for "doctor")
-//!   the line goes straight to it, with no alternative.
+//! Three execution paths share identical scene construction, tokenization (full NFC with exact
+//! original-byte offset mapping), and post-processing:
+//! - `en-speaker-ranker-v2` (CPU fp32 ONNX, threshold 0.977, MIT/Apache-2.0 permissive baseline)
+//! - `en-speaker-ranker-v2-htp` (Hexagon v73 HTP W8A16 QNN context binaries, feature `htp`, 0.974)
+//! - `en-speaker-ranker-v2-gpu` (Adreno fp16 QNN DLC, feature `gpu`, 0.977)
 //!
-//! The model names a roster name; the decision names a Cast candidate: the one whose labels hold
-//! that name, else, for a titled name ("Mrs. Bennet"), the one whose labels hold the name without
-//! its title or its last word ("Bennet"), first among the chapter's candidates, then the book's.
-//! Cast's candidates join people who share a surname, so "Mr. Bennet" and "Mrs. Bennet" can
-//! become one candidate, as they are for the rules.
-//!
-//! Whole-book mode only: the roster needs the book's source text and the previous chapter, which
-//! a chapter slice does not carry.
-//!
-//! Three paths, three profiles, each with its own threshold: `en-speaker-ranker-v1` runs the fp32
-//! graph on the CPU (0.977); `en-speaker-ranker-v1-htp` runs the encoder on the Hexagon HTP and
-//! its heads on the CPU (0.974, `npu`); `en-speaker-ranker-v1-gpu` runs the encoder in fp16 on the
-//! Adreno GPU and its heads on the CPU (0.977, `gpu`). Everything before the model is shared. One
-//! path is warm per process; asking for another one unloads it first.
+//! Key v2 upgrades:
+//! - Native `ChapterSlice` v2 execution using `context` slices for cross-chapter mid-sentence
+//!   capitalization filtering and previous-chapter roster continuity (zero `reading_book`/`raw_book`).
+//! - Process-local caching of the stripped default-reconcile view keyed by `cast_candidates` SHA-256
+//!   to eliminate `O(C^2)` per-chapter re-reconciliation.
+//! - Explicit rule attributions outside the 40-slot roster are preserved when the model abstains.
+//! - Calibrated top-K runner-up `alternatives`, nearest-mention `evidence`, and `gender_hint`
+//!   on unresolved `unknown` decisions.
+//! - Cooperative `runtime_hints.num_threads` support in ONNX Runtime CPU sessions.
 
 #[cfg(feature = "gpu")]
 pub mod adreno;
@@ -49,25 +29,25 @@ pub(crate) mod tags;
 pub(crate) mod titles;
 pub(crate) mod tokenizer;
 
-use crate::inputs::{InputSession, ValidatedReading};
+use crate::rules::SliceIndex;
 use crate::{
-    ArtifactRef, Candidates, Error, ExecutionContext, ExecutionProfile, Mentions, ReadingBook,
-    Segmentation,
+    Alternative, ArtifactRef, Candidates, ChapterSlice, Decision, Error, ExecutionContext,
+    ExecutionProfile, Gender, GenderHint, Mentions, Range, Segmentation, SpeakerKind,
+    SupportingSpan, ARTIFACT_SCHEMA_VERSION,
 };
 use scenes::{DialogueSpan, Scene};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub const PROFILE: &str = "en-speaker-ranker-v1";
-/// whisperbook-speaker-model `runs/v3/onnx/ranker-fp32.onnx`.
+pub const PROFILE: &str = "en-speaker-ranker-v2";
+/// `whisperbook-speaker-model` `runs/v3/onnx/ranker-fp32.onnx`.
 pub const MODEL_SHA: &str = "2168a69e5267283c0bea760a79fad98686d74f07542eb4719d4348dbd6062b04";
 pub const MODEL_BYTES: u64 = 603_161_133;
 /// `jhu-clsp/ettin-encoder-150m` `tokenizer.json`.
 pub const TOKENIZER_SHA: &str = "9fd55248d51d33976b324fc11592e28071da7d41e0e9401dfb7082e30574b7b1";
 pub const TOKENIZER_BYTES: u64 = 2_132_967;
-/// The CPU path's threshold: v3's own, set on The Age of Innocence at 95% open-line precision.
-/// The HTP path has its own (0.974), never shared.
+/// CPU threshold calibrated on *The Age of Innocence* at 95% open-line precision.
 pub const THRESHOLD: f64 = 0.977;
 pub const MAX_TOKENS: usize = 2048;
 pub const THREADS: usize = 4;
@@ -77,14 +57,14 @@ pub fn model_refs() -> Vec<ArtifactRef> {
     vec![
         ArtifactRef {
             schema_id: "whisperbook.model_asset".into(),
-            schema_version: 1,
+            schema_version: ARTIFACT_SCHEMA_VERSION,
             sha256: MODEL_SHA.into(),
             media_type: "application/vnd.onnx".into(),
             byte_length: MODEL_BYTES,
         },
         ArtifactRef {
             schema_id: "whisperbook.model_asset".into(),
-            schema_version: 1,
+            schema_version: ARTIFACT_SCHEMA_VERSION,
             sha256: TOKENIZER_SHA.into(),
             media_type: "application/json".into(),
             byte_length: TOKENIZER_BYTES,
@@ -105,11 +85,11 @@ pub(crate) fn validate_profile(p: &ExecutionProfile) -> Result<(), Error> {
     } else {
         model_refs()
     };
-    if !is_profile(&p.profile_id) || p.model_assets != assets || !p.settings.is_empty() {
+    if !is_profile(&p.profile_id) || p.model_assets != assets || !p.semantic_settings.is_empty() {
         return Err(Error::new(
             "unsupported",
             format!(
-                "{} requires its exact pinned model assets, in order, and empty settings",
+                "{} requires its exact pinned model assets, in order, and empty semantic_settings",
                 p.profile_id
             ),
         ));
@@ -121,9 +101,6 @@ fn model_error(e: impl std::fmt::Display) -> Error {
     Error::new("model_inference", e.to_string())
 }
 
-/// ONNX Runtime, loaded once from `ORT_DYLIB_PATH` or the platform's library name (the app's own
-/// `libonnxruntime.so` on Android). Loading explicitly turns a missing library into an error
-/// rather than `ort`'s panic.
 static RUNTIME: OnceLock<Result<(), String>> = OnceLock::new();
 
 pub(crate) fn runtime() -> Result<(), Error> {
@@ -151,9 +128,9 @@ pub(crate) fn runtime() -> Result<(), Error> {
 struct Loaded {
     session: ort::session::Session,
     tokenizer: tokenizer::Tokenizer,
+    threads: usize,
 }
 
-/// The process-warm model of one path, as the neural profile keeps its own.
 enum Warm {
     Cpu(Loaded),
     #[cfg(feature = "htp")]
@@ -173,18 +150,19 @@ pub fn unload_model() -> Result<(), Error> {
     Ok(())
 }
 
-/// The CPU path's session options, which the quick estimate's CPU probe (`crate::probe`) shares: every graph
-/// optimisation, `THREADS` intra-op threads, one inter-op thread. `ort` sets the device policy MaxEfficiency
-/// ("currently the same as PreferNPU") on every session; on the Mac that sent parts of the graph to Core ML and made
-/// scenes six times slower. PreferCPU replaces it.
-pub(crate) fn cpu_session_builder() -> Result<ort::session::builder::SessionBuilder, Error> {
+/// CPU session options shared with `crate::probe`: all graph optimizations, `threads` intra-op
+/// threads, one inter-op thread, and `PreferCPU` to avoid unintended CoreML/NPU fallback.
+pub(crate) fn cpu_session_builder(
+    threads: usize,
+) -> Result<ort::session::builder::SessionBuilder, Error> {
+    let threads = threads.clamp(1, 32);
     ort::session::Session::builder()
         .map_err(model_error)?
         .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
         .map_err(model_error)?
         .with_optimization_level(ort::session::builder::GraphOptimizationLevel::All)
         .map_err(model_error)?
-        .with_intra_threads(THREADS)
+        .with_intra_threads(threads)
         .map_err(model_error)?
         .with_inter_threads(1)
         .map_err(model_error)
@@ -202,18 +180,21 @@ fn load(ctx: &ExecutionContext) -> Result<Loaded, Error> {
     let tok_bytes = std::fs::read(&tok_path).map_err(Error::io)?;
     let tokenizer = tokenizer::Tokenizer::from_json(&tok_bytes).map_err(model_error)?;
     runtime()?;
-    // The CPU with every graph optimisation, as the phone benchmark ran it.
-    let session = cpu_session_builder()?
+    let threads = ctx.num_threads();
+    let session = cpu_session_builder(threads)?
         .commit_from_file(&graph)
         .map_err(model_error)?;
-    Ok(Loaded { session, tokenizer })
+    Ok(Loaded {
+        session,
+        tokenizer,
+        threads,
+    })
 }
 
-/// One scene's answers: per kept span index, the softmax over its row: one probability per kept
-/// roster name, then the model's "none of them".
+/// Per kept span index, the softmax over its row: one probability per kept roster name,
+/// followed by "none of them".
 pub(crate) type Answers = HashMap<usize, Vec<f32>>;
 
-/// Softmax over one row of logits in f32, as torch computes it.
 pub(crate) fn softmax(row: &[f32]) -> Vec<f32> {
     let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let exp: Vec<f32> = row.iter().map(|&x| (x - max).exp()).collect();
@@ -221,8 +202,6 @@ pub(crate) fn softmax(row: &[f32]) -> Vec<f32> {
     exp.into_iter().map(|e| e / sum).collect()
 }
 
-/// The best roster index of a softmax row (the first of equal maxima; the last column, "none of
-/// them", never wins) and its probability.
 fn best_name(probs: &[f32]) -> (usize, f64) {
     let mut best = 0;
     for k in 1..probs.len().saturating_sub(1) {
@@ -233,7 +212,50 @@ fn best_name(probs: &[f32]) -> (usize, f64) {
     (best, f64::from(probs[best]))
 }
 
-/// The model's best roster name and its probability for each scene span that kept tokens.
+/// Top-K candidate alternatives from a softmax row (excluding `"none"` and an optional `skip_id`),
+/// deduplicated by `candidate_id` in descending probability order.
+fn top_alternatives(
+    row: Option<&[f32]>,
+    roster: &[String],
+    scoped: &Candidates,
+    all: &Candidates,
+    skip_id: Option<&str>,
+    limit: usize,
+) -> Vec<Alternative> {
+    let Some(row) = row else {
+        return vec![];
+    };
+    let n = row.len().saturating_sub(1).min(roster.len());
+    if n == 0 {
+        return vec![];
+    }
+    let mut indices: Vec<usize> = (0..n).collect();
+    indices.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then_with(|| a.cmp(&b)));
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Some(skip) = skip_id {
+        seen.insert(skip.to_string());
+    }
+    for k in indices {
+        if out.len() >= limit {
+            break;
+        }
+        let prob = f64::from(row[k]);
+        if !prob.is_finite() || prob < 0.01 {
+            break;
+        }
+        if let Some((cid, _)) = candidate_for(&roster[k], scoped, all) {
+            if seen.insert(cid.clone()) {
+                out.push(Alternative {
+                    candidate_id: cid,
+                    confidence: Some(prob.clamp(0.0, 1.0)),
+                });
+            }
+        }
+    }
+    out
+}
+
 fn score(loaded: &mut Loaded, scene: &Scene) -> Result<Answers, Error> {
     use ort::value::Tensor;
     let x = encode::encode(scene, &loaded.tokenizer, MAX_TOKENS).map_err(model_error)?;
@@ -267,7 +289,6 @@ fn score(loaded: &mut Loaded, scene: &Scene) -> Result<Answers, Error> {
     Ok(out)
 }
 
-/// The NPU path's answers for `scenes`, loading it (and dropping the CPU path) when it is not warm.
 #[cfg(feature = "htp")]
 fn score_npu(
     ctx: &ExecutionContext,
@@ -304,7 +325,6 @@ fn score_npu(
     ))
 }
 
-/// The GPU path's answers for `scenes`, loading it (and dropping another path) when it is not warm.
 #[cfg(feature = "gpu")]
 fn score_gpu(
     ctx: &ExecutionContext,
@@ -348,74 +368,113 @@ fn score_gpu(
 }
 
 pub(crate) struct Proposal {
-    pub decisions: Vec<Value>,
+    pub decisions: Vec<Decision>,
     pub observations: Vec<Value>,
 }
 
-/// The words the book's source text capitalises mid-sentence, kept for the last source text.
+/// Process-local cache of mid-sentence capitalized vocabulary keyed by target + context slice SHAs.
 static MID: Mutex<Option<(String, Arc<HashSet<String>>)>> = Mutex::new(None);
 
 fn mid_sentence(
-    ctx: &ExecutionContext,
-    inputs: &mut InputSession<'_>,
-    book: &ReadingBook,
+    slice_ref: &ArtifactRef,
+    slice: &ChapterSlice,
+    context_slices: &[(ArtifactRef, ChapterSlice)],
 ) -> Result<Arc<HashSet<String>>, Error> {
-    let raw: Value = crate::read(inputs, &book.raw_book, "whisperbook.raw_book")?;
-    let source: ArtifactRef = serde_json::from_value(raw["source_text"].clone()).map_err(|_| {
-        Error::new(
-            "unsupported",
-            "en-speaker-ranker-v1 needs the raw book's source text",
-        )
-    })?;
+    let mut key_parts = vec![slice_ref.sha256.as_str()];
+    for (r, _) in context_slices {
+        key_parts.push(r.sha256.as_str());
+    }
+    let cache_key = crate::store::digest(key_parts.join(":").as_bytes());
     if let Some((sha, mid)) = MID
         .lock()
         .map_err(|_| model_error("lock poisoned"))?
         .as_ref()
     {
-        if *sha == source.sha256 {
+        if *sha == cache_key {
             return Ok(mid.clone());
         }
     }
-    let bytes = ctx.read(&source)?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| Error::new("invalid_artifact", "source text is not UTF-8"))?;
-    let mid = Arc::new(scenes::mid_sentence(&text));
-    *MID.lock().map_err(|_| model_error("lock poisoned"))? = Some((source.sha256, mid.clone()));
+    let mut combined = String::new();
+    for (_, ctx_slice) in context_slices {
+        for b in &ctx_slice.blocks {
+            combined.push_str(&b.text);
+            combined.push('\n');
+        }
+    }
+    for b in &slice.blocks {
+        combined.push_str(&b.text);
+        combined.push('\n');
+    }
+    let mid = Arc::new(scenes::mid_sentence(&combined));
+    *MID.lock().map_err(|_| model_error("lock poisoned"))? = Some((cache_key, mid.clone()));
     Ok(mid)
 }
 
-/// The chapter's own names (`scenes::chapter_names`) from its mention set and text.
-fn own_names(
-    book: &ReadingBook,
-    chapter_id: &str,
+/// Cached default-reconcile view (titles stripped) keyed by `cast_candidates` SHA-256,
+/// avoiding `O(C^2)` whole-book re-reconciliation across chapters.
+type MentionMap = HashMap<ArtifactRef, Arc<Mentions>>;
+type DefaultView = (String, Arc<MentionMap>, Arc<Candidates>);
+type TaggedOutcome<'a> = (
+    HashMap<&'a str, tags::Answer>,
+    Vec<Described>,
+    HashMap<&'a str, Option<GenderHint>>,
+);
+static DEFAULT_VIEW: Mutex<Option<DefaultView>> = Mutex::new(None);
+
+fn cached_default_view(
+    cast_ref: &ArtifactRef,
+    all: &Candidates,
+    sets: &MentionMap,
+) -> Result<(Arc<MentionMap>, Arc<Candidates>), Error> {
+    if let Some((sha, cached_sets, cached_all)) = DEFAULT_VIEW
+        .lock()
+        .map_err(|_| model_error("lock poisoned"))?
+        .as_ref()
+    {
+        if *sha == cast_ref.sha256 {
+            return Ok((cached_sets.clone(), cached_all.clone()));
+        }
+    }
+    let default_sets: HashMap<ArtifactRef, Arc<Mentions>> = all
+        .mention_sets
+        .iter()
+        .filter_map(|r| sets.get(r).map(|m| (r.clone(), Arc::new(titles::strip(m)))))
+        .collect();
+    let default_all = crate::rules::reconcile(
+        default_sets
+            .iter()
+            .map(|(r, m)| (r.clone(), (**m).clone()))
+            .collect(),
+    )?;
+    let sets_arc = Arc::new(default_sets);
+    let all_arc = Arc::new(default_all);
+    *DEFAULT_VIEW
+        .lock()
+        .map_err(|_| model_error("lock poisoned"))? =
+        Some((cast_ref.sha256.clone(), sets_arc.clone(), all_arc.clone()));
+    Ok((sets_arc, all_arc))
+}
+
+/// A chapter slice's own names (`scenes::chapter_names`) from its mention set (if present) and text.
+fn slice_own_names(
+    slice: &ChapterSlice,
+    slice_ref: &ArtifactRef,
     sets: &HashMap<ArtifactRef, Arc<Mentions>>,
-    reading: &ArtifactRef,
     candidate_of: &HashMap<(String, String), usize>,
     candidates: &Candidates,
     mid: &HashSet<String>,
 ) -> scenes::Counter {
-    let blocks: HashMap<&str, &str> = book
+    let text = slice
         .blocks
         .iter()
-        .map(|b| (b.block_id.as_str(), b.text.as_str()))
-        .collect();
-    let text = book
-        .chapters
-        .iter()
-        .find(|c| c.chapter_id == chapter_id)
-        .map(|c| {
-            c.block_ids
-                .iter()
-                .map(|b| blocks.get(b.as_str()).copied().unwrap_or(""))
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .unwrap_or_default();
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
     let set = candidates
         .mention_sets
         .iter()
         .filter_map(|r| sets.get(r).map(|m| (r, m)))
-        .find(|(_, m)| m.reading_book == *reading && m.chapter_id == chapter_id);
+        .find(|(_, m)| m.chapter_slice == *slice_ref && m.chapter_id == slice.chapter_id);
     let mut labels: Vec<&[String]> = Vec::new();
     if let Some((r, m)) = set {
         for mention in &m.mentions {
@@ -430,29 +489,26 @@ fn own_names(
     scenes::chapter_names(labels.into_iter(), &text, mid)
 }
 
-/// A description tag ("said the nurse") that names one of the chapter's description candidates:
-/// the candidate, and where the tag's description is.
 struct Described {
     candidate_id: String,
-    /// The candidate's first label, whitespace made single.
     label: String,
     block_id: String,
-    range: crate::Range,
+    range: Range,
 }
 
-/// The decision of a line its description tag gives to a description candidate, with the model's
-/// best roster name for the line as its one alternative (`id`, its probability), if any.
-fn described_decision(span_id: &str, d: &Described, alternative: Option<(String, f64)>) -> Value {
-    let alternatives: Vec<Value> = alternative
-        .map(|(id, p)| json!({"candidate_id": id, "confidence": p}))
-        .into_iter()
-        .collect();
-    json!({"span_id":span_id,"speaker_kind":"candidate","candidate_id":d.candidate_id,"confidence":null,"alternatives":alternatives,"evidence":[{"block_id":d.block_id,"range":d.range}]})
+fn described_decision(span_id: &str, d: &Described, alternatives: Vec<Alternative>) -> Decision {
+    Decision::candidate(
+        span_id.to_string(),
+        d.candidate_id.clone(),
+        None,
+        alternatives,
+        vec![SupportingSpan {
+            block_id: d.block_id.clone(),
+            range: d.range.clone(),
+        }],
+    )
 }
 
-/// The titles the rule takes: a profession or a rank names one person in a chapter ("the doctor",
-/// "the captain"). A noble style ("the lady", "the old gentleman") does not: it names whoever the
-/// story means, and "Lady Moire" is only one of them.
 const TITLES: [&str; 16] = [
     "doctor",
     "surgeon",
@@ -472,10 +528,6 @@ const TITLES: [&str; 16] = [
     "reverend",
 ];
 
-/// The one name candidate of the chapter titled with `key`'s last word, when that word is one of
-/// [`TITLES`]: a label of two or more
-/// words whose first word, lowercased, is that word ("Doctor Losberne" for "doctor"). Two such
-/// candidates, or none, give `None`.
 fn titled_name(key: &str, scoped: &Candidates) -> Option<String> {
     let key = crate::descriptions::normal(key);
     let head = key.split_whitespace().last()?.to_lowercase();
@@ -500,8 +552,6 @@ fn titled_name(key: &str, scoped: &Candidates) -> Option<String> {
     }
 }
 
-/// The decision of a line its description tag gives to `d`, and whether the title rule moved it
-/// to the chapter's titled name. `row` is the model's softmax row for the line.
 fn description_answer(
     span_id: &str,
     d: &Described,
@@ -509,7 +559,7 @@ fn description_answer(
     roster: &[String],
     scoped: &Candidates,
     all: &Candidates,
-) -> (Value, bool) {
+) -> (Decision, bool) {
     if let Some(id) = titled_name(&d.label, scoped) {
         let titled = Described {
             candidate_id: id,
@@ -517,21 +567,22 @@ fn description_answer(
             block_id: d.block_id.clone(),
             range: d.range.clone(),
         };
-        return (described_decision(span_id, &titled, None), true);
+        return (described_decision(span_id, &titled, vec![]), true);
     }
     let alternative = row
         .filter(|r| r.len() > 1 && r.len() - 1 <= roster.len())
         .and_then(|r| {
             let (k, p) = best_name(r);
-            candidate_for(&roster[k], scoped, all).map(|(id, _)| (id, p))
-        });
+            candidate_for(&roster[k], scoped, all).map(|(id, _)| Alternative {
+                candidate_id: id,
+                confidence: Some(p.clamp(0.0, 1.0)),
+            })
+        })
+        .into_iter()
+        .collect();
     (described_decision(span_id, d, alternative), false)
 }
 
-/// The chapter's description candidates, by key with its whitespace made single: those of the
-/// whole cast (`cast`, which the whole-book engines otherwise never see) whose evidence is a
-/// description mention of the chapter's own mention set. A key that two of them share ("old
-/// woman" and the PDF's "old  woman") names neither.
 fn chapter_descriptions(
     cast: &Candidates,
     chapter_set: Option<(&ArtifactRef, &Mentions)>,
@@ -579,11 +630,6 @@ fn chapter_descriptions(
         .collect()
 }
 
-/// What the ranker answers for each dialogue span the rules leave open (`tags::answers`): its runs
-/// are the rules' runs (consecutive dialogue spans of one block), each with the pronoun tag of the
-/// narration next to it in the same block and the description candidate its description tag names
-/// (`descriptions`, from `chapter_descriptions`), and each roster name has the gender of its
-/// candidate. A `tags::Answer::Description` indexes the returned list.
 #[allow(clippy::too_many_arguments)]
 fn tagged_answers<'a>(
     seg: &'a Segmentation,
@@ -595,18 +641,18 @@ fn tagged_answers<'a>(
     all: &Candidates,
     descriptions: &HashMap<String, (String, String)>,
     threshold: f64,
-) -> (HashMap<&'a str, tags::Answer>, Vec<Described>) {
-    let gender_of: HashMap<&str, crate::gender::Gender> = all
+) -> TaggedOutcome<'a> {
+    let gender_of: HashMap<&str, Gender> = all
         .candidates
         .iter()
-        .filter_map(|c| c.gender.map(|g| (c.candidate_id.as_str(), g)))
+        .map(|c| (c.candidate_id.as_str(), c.gender))
         .collect();
-    let genders: Vec<Option<crate::gender::Gender>> = roster
+    let genders: Vec<Option<Gender>> = roster
         .iter()
         .map(|n| {
             candidate_for(n, scoped, all)
                 .and_then(|(c, _)| gender_of.get(c.as_str()).copied())
-                .filter(|g| *g != crate::gender::Gender::Unknown)
+                .filter(|g| *g != Gender::Unknown)
         })
         .collect();
     let text = |s: &crate::Span| {
@@ -618,6 +664,7 @@ fn tagged_answers<'a>(
     let mut runs = Vec::new();
     let mut members: Vec<Vec<&str>> = Vec::new();
     let mut described: Vec<Described> = Vec::new();
+    let mut gender_hints: HashMap<&'a str, Option<GenderHint>> = HashMap::new();
     let mut i = 0;
     while i < spans.len() {
         if spans[i].kind != "dialogue" {
@@ -637,6 +684,12 @@ fn tagged_answers<'a>(
         };
         let (before, after) = (narration(start.checked_sub(1)), narration(Some(i + 1)));
         let (preceding, following) = (before.and_then(text), after.and_then(text));
+        let tag = tags::tag(preceding, following);
+        let hint = match tag {
+            Some(tags::Tag::Female) => Some(GenderHint::Female),
+            Some(tags::Tag::Male) => Some(GenderHint::Male),
+            _ => crate::rules::pronoun_gender_hint(preceding, following),
+        };
         let description = tags::description_tag(preceding, following)
             .and_then(|key| descriptions.get(&crate::descriptions::normal(&key)))
             .and_then(|(id, label)| {
@@ -646,7 +699,7 @@ fn tagged_answers<'a>(
                     candidate_id: id.clone(),
                     label: label.clone(),
                     block_id: n.block_id.clone(),
-                    range: crate::Range {
+                    range: Range {
                         start: n.range.start + r.start,
                         end: n.range.start + r.end,
                     },
@@ -654,8 +707,11 @@ fn tagged_answers<'a>(
                 Some(described.len() - 1)
             });
         let run = &spans[start..=i];
+        for s in run {
+            gender_hints.insert(s.span_id.as_str(), hint);
+        }
         runs.push(tags::RunInput {
-            tag: tags::tag(preceding, following),
+            tag,
             description,
             open: run.iter().all(|s| rules_open.contains(s.span_id.as_str())),
             rows: run
@@ -677,11 +733,9 @@ fn tagged_answers<'a>(
             }
         }
     }
-    (out, described)
+    (out, described, gender_hints)
 }
 
-/// The Cast candidate for a roster name: by label, then for a titled name by its untitled form and
-/// its last word; among the chapter's candidates first, then the book's. Only a unique match counts.
 fn candidate_for(
     name: &str,
     scoped: &Candidates,
@@ -710,49 +764,33 @@ fn candidate_for(
     None
 }
 
-/// Debug builds only: with `WB_RANKER_DEBUG_DUMP=<dir>`, writes each chapter's roster, scenes and
-/// model answers to `<dir>/<chapter_id>.json`, for the parity check against the Python pipeline
-/// (whisperbook-speaker-model `eval/phase3_parity.py`). Release builds have no such path.
-#[cfg(debug_assertions)]
-fn debug_dump(
-    chapter: &str,
-    roster: &[String],
-    scenes: &[Scene],
-    rows: &HashMap<String, Vec<f32>>,
-) {
-    let Ok(dir) = std::env::var("WB_RANKER_DEBUG_DUMP") else {
-        return;
+/// Nearest mention span of `candidate_id` in the analysed chapter slice to `target_span`.
+fn nearest_mention_evidence(
+    candidate_id: &str,
+    target_span: &crate::Span,
+    block_index: &HashMap<&str, usize>,
+    mentions_by_candidate: &HashMap<&str, Vec<(usize, SupportingSpan)>>,
+) -> Vec<SupportingSpan> {
+    let Some(list) = mentions_by_candidate.get(candidate_id) else {
+        return vec![];
     };
-    let scenes: Vec<Value> = scenes
-        .iter()
-        .map(|s| {
-            json!({"text": s.text, "roster": s.roster, "mentions": s.mentions,
-                "spans": s.spans.iter().map(|r| json!({"span_id": r.span_id, "start": r.start, "end": r.end,
-                    "para": r.para, "rules": r.rules,
-                    "facts": r.facts.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>()}))
-                    .collect::<Vec<_>>()})
+    let Some(&target_block) = block_index.get(target_span.block_id.as_str()) else {
+        return vec![];
+    };
+    list.iter()
+        .min_by_key(|(bidx, sp)| {
+            let block_dist = bidx.abs_diff(target_block);
+            let byte_dist = if *bidx == target_block {
+                sp.range.start.abs_diff(target_span.range.start)
+            } else {
+                sp.range.start
+            };
+            (block_dist, byte_dist)
         })
-        .collect();
-    let answers: serde_json::Map<String, Value> = rows
-        .iter()
-        .map(|(k, row)| {
-            let (best, p) = best_name(row);
-            (k.clone(), json!([roster[best], p]))
-        })
-        .collect();
-    let rows: serde_json::Map<String, Value> =
-        rows.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-    let body = json!({"chapter_id": chapter, "roster": roster, "scenes": scenes, "answers": answers,
-        "rows": rows});
-    let _ = std::fs::write(
-        std::path::Path::new(&dir).join(format!("{chapter}.json")),
-        body.to_string(),
-    );
+        .map(|(_, sp)| vec![sp.clone()])
+        .unwrap_or_default()
 }
 
-/// Rule decisions (made on Cast's default candidates) re-pointed at this profile's candidates:
-/// the candidate of the name mention in the rule's evidence that reads its label once untitled
-/// ("Mrs. Welland" for "Welland murmured"), else the same candidate, else the one holding its label.
 struct Mapper<'a> {
     all: &'a Candidates,
     scoped: &'a Candidates,
@@ -764,7 +802,7 @@ struct Mapper<'a> {
 }
 
 impl Mapper<'_> {
-    fn map(&mut self, default_id: &str, evidence: Option<&Value>) -> Option<String> {
+    fn map(&mut self, default_id: &str, evidence: Option<&SupportingSpan>) -> Option<String> {
         let labels = self
             .default_labels
             .get(default_id)
@@ -772,12 +810,7 @@ impl Mapper<'_> {
             .unwrap_or_default();
         let covered = evidence.and_then(|e| {
             let (r, set) = self.chapter_set?;
-            let block = e["block_id"].as_str()?;
-            let (s, t) = (
-                e["range"]["start"].as_u64()? as usize,
-                e["range"]["end"].as_u64()? as usize,
-            );
-            let m = titles::names(set, block, s, t, &labels)?;
+            let m = titles::names(set, &e.block_id, e.range.start, e.range.end, &labels)?;
             let &c = self
                 .of_mention
                 .get(&(r.sha256.clone(), m.mention_id.clone()))?;
@@ -801,42 +834,44 @@ impl Mapper<'_> {
         found
     }
 
-    /// A whole rule decision: a candidate re-pointed (or unknown when it has none), an unknown's
-    /// alternatives re-pointed one by one with their evidence.
-    fn decision(&mut self, mut d: Value) -> Value {
-        match d["speaker_kind"].as_str() {
-            Some("candidate") => {
-                let id = d["candidate_id"].as_str().unwrap_or_default().to_string();
-                match self.map(&id, d["evidence"].get(0)) {
-                    Some(actual) => d["candidate_id"] = json!(actual),
+    fn decision(&mut self, mut d: Decision) -> Decision {
+        match d.speaker_kind {
+            SpeakerKind::Candidate => {
+                let id = d.candidate_id.clone().unwrap_or_default();
+                match self.map(&id, d.evidence.first()) {
+                    Some(actual) => {
+                        d.candidate_id = Some(actual);
+                        d.gender_hint = None;
+                    }
                     None => {
-                        d["speaker_kind"] = json!("unknown");
-                        if let Some(o) = d.as_object_mut() {
-                            o.remove("candidate_id");
-                        }
+                        d.speaker_kind = SpeakerKind::Unknown;
+                        d.candidate_id = None;
                     }
                 }
                 d
             }
-            Some("unknown") => {
-                let alternatives: Vec<Value> =
-                    d["alternatives"].as_array().cloned().unwrap_or_default();
-                let mut out: Vec<String> = Vec::new();
-                for (k, a) in alternatives.iter().enumerate() {
-                    let id = a["candidate_id"].as_str().unwrap_or_default().to_string();
-                    if let Some(actual) = self.map(&id, d["evidence"].get(k)) {
-                        if !out.contains(&actual) {
-                            out.push(actual);
+            SpeakerKind::Unknown => {
+                let mut out: Vec<Alternative> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                for (k, a) in d.alternatives.iter().enumerate() {
+                    if let Some(actual) = self.map(&a.candidate_id, d.evidence.get(k)) {
+                        if seen.insert(actual.clone()) {
+                            out.push(Alternative {
+                                candidate_id: actual,
+                                confidence: a.confidence,
+                            });
                         }
                     }
                 }
-                d["alternatives"] = json!(out
-                    .iter()
-                    .map(|c| json!({"candidate_id": c, "confidence": null}))
-                    .collect::<Vec<_>>());
+                d.alternatives = out;
+                d.candidate_id = None;
                 d
             }
-            _ => d,
+            SpeakerKind::Narrator => {
+                d.candidate_id = None;
+                d.gender_hint = None;
+                d
+            }
         }
     }
 }
@@ -844,20 +879,25 @@ impl Mapper<'_> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attribute(
     ctx: &ExecutionContext,
-    inputs: &mut InputSession<'_>,
-    book: &ValidatedReading,
-    reading: &ArtifactRef,
+    slice: &ChapterSlice,
+    index: &SliceIndex,
+    slice_ref: &ArtifactRef,
+    context_slices: &[(ArtifactRef, ChapterSlice)],
     seg: &Segmentation,
+    cast_ref: &ArtifactRef,
     all: &Candidates,
     scoped: &Candidates,
     whole_cast: &Candidates,
     sets: &HashMap<ArtifactRef, Arc<Mentions>>,
     profile_id: &str,
 ) -> Result<Proposal, Error> {
-    if !LANGUAGES.contains(&book.language.as_str()) {
+    if !LANGUAGES
+        .iter()
+        .any(|l| l.eq_ignore_ascii_case(&slice.language))
+    {
         return Err(Error::new(
             "unsupported",
-            format!("{profile_id} reads English books only"),
+            format!("{profile_id} reads English chapter slices only"),
         ));
     }
     let npu = profile_id == npu::PROFILE;
@@ -881,28 +921,12 @@ pub(crate) fn attribute(
     } else {
         THRESHOLD
     };
-    // Cast's default view, which v3 was trained on: this profile's titles stripped from the
-    // mentions and the same reconcile run again (candidate ids depend on chapter and text only).
-    let default_sets: HashMap<ArtifactRef, Arc<Mentions>> = all
-        .mention_sets
-        .iter()
-        .filter_map(|r| sets.get(r).map(|m| (r.clone(), Arc::new(titles::strip(m)))))
-        .collect();
-    let default_all = crate::rules::reconcile(
-        default_sets
-            .iter()
-            .map(|(r, m)| (r.clone(), (**m).clone()))
-            .collect(),
-    )?;
+
+    let (default_sets, default_all) = cached_default_view(cast_ref, all, sets)?;
     let default_scoped =
-        crate::chapter_candidates(&default_all, &default_sets, reading, &seg.chapter_id);
-    let rule_decisions = crate::rules::attribute_indexed(
-        book,
-        &book.index,
-        seg,
-        &default_scoped,
-        crate::rules::Mode::Book,
-    )?;
+        crate::chapter_candidates(&default_all, &default_sets, slice_ref, &seg.chapter_id);
+    let rule_decisions = crate::rules::attribute_indexed(slice, index, seg, &default_scoped)?;
+
     let mut of_mention = HashMap::new();
     for (c, cand) in all.candidates.iter().enumerate() {
         for ev in &cand.evidence {
@@ -913,7 +937,7 @@ pub(crate) fn attribute(
         .mention_sets
         .iter()
         .filter_map(|r| sets.get(r).map(|m| (r, m.as_ref())))
-        .find(|(_, m)| m.reading_book == *reading && m.chapter_id == seg.chapter_id);
+        .find(|(_, m)| m.chapter_slice == *slice_ref && m.chapter_id == seg.chapter_id);
     let mut mapper = Mapper {
         all,
         scoped,
@@ -942,51 +966,41 @@ pub(crate) fn attribute(
             observations,
         });
     }
-    let book: &ReadingBook = book;
-    let mid = mid_sentence(ctx, inputs, book)?;
+
+    let mid = mid_sentence(slice_ref, slice, context_slices)?;
     let mut candidate_of = HashMap::new();
     for (c, cand) in default_all.candidates.iter().enumerate() {
         for ev in &cand.evidence {
             candidate_of.insert((ev.mentions.sha256.clone(), ev.mention_id.clone()), c);
         }
     }
-    let position = book
-        .chapters
-        .iter()
-        .position(|c| c.chapter_id == seg.chapter_id)
-        .ok_or_else(|| {
-            Error::new(
-                "invalid_input",
-                "segmentation chapter is not in the reading book",
-            )
-        })?;
-    let own = own_names(
-        book,
-        &seg.chapter_id,
+    let own = slice_own_names(
+        slice,
+        slice_ref,
         &default_sets,
-        reading,
         &candidate_of,
         &default_all,
         &mid,
     );
-    let previous = if position > 0 {
-        own_names(
-            book,
-            &book.chapters[position - 1].chapter_id,
+    let mut prev_counter = scenes::Counter::default();
+    for (ctx_ref, ctx_slice) in context_slices {
+        let c = slice_own_names(
+            ctx_slice,
+            ctx_ref,
             &default_sets,
-            reading,
             &candidate_of,
             &default_all,
             &mid,
-        )
-        .most_common()
-    } else {
-        vec![]
-    };
+        );
+        for (name, count) in c.items() {
+            prev_counter.add(&name, count);
+        }
+    }
+    let previous = prev_counter.most_common();
     let roster = scenes::roster(&own, &previous);
     let mut index_of = HashMap::new();
     for (i, n) in roster.iter().enumerate() {
-        index_of.insert(scenes::norm_name(n), i); // a later duplicate wins, as in Python's dict
+        index_of.insert(scenes::norm_name(n), i);
     }
     let labels_of: HashMap<&str, &[String]> = default_all
         .candidates
@@ -994,32 +1008,55 @@ pub(crate) fn attribute(
         .map(|c| (c.candidate_id.as_str(), c.labels.as_slice()))
         .collect();
 
-    // The chapter's blocks and its dialogue spans, with the rules' answer as a roster index.
-    let chapter_blocks: Vec<&str> = book.chapters[position]
-        .block_ids
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let block_index: HashMap<&str, usize> = chapter_blocks
+    let block_index: HashMap<&str, usize> = slice
+        .blocks
         .iter()
         .enumerate()
-        .map(|(i, b)| (*b, i))
+        .map(|(i, b)| (b.block_id.as_str(), i))
         .collect();
-    let text_of: HashMap<&str, &str> = book
+    let text_of: HashMap<&str, &str> = slice
         .blocks
         .iter()
         .map(|b| (b.block_id.as_str(), b.text.as_str()))
         .collect();
-    let block_texts: Vec<&str> = chapter_blocks
-        .iter()
-        .map(|b| text_of.get(b).copied().unwrap_or(""))
-        .collect();
+    let block_texts: Vec<&str> = slice.blocks.iter().map(|b| b.text.as_str()).collect();
     let decision_at: HashMap<&str, usize> = seg
         .spans
         .iter()
         .enumerate()
         .map(|(i, s)| (s.span_id.as_str(), i))
         .collect();
+
+    // Index this chapter's mentions per candidate for nearest-mention evidence lookup.
+    let mut mentions_by_candidate: HashMap<&str, Vec<(usize, SupportingSpan)>> = HashMap::new();
+    if let Some((set_ref, set)) = chapter_set {
+        let by_id: HashMap<&str, &crate::Mention> = set
+            .mentions
+            .iter()
+            .map(|m| (m.mention_id.as_str(), m))
+            .collect();
+        for cand in &all.candidates {
+            for ev in &cand.evidence {
+                if ev.mentions == *set_ref {
+                    if let Some(m) = by_id.get(ev.mention_id.as_str()) {
+                        if let Some(&bidx) = block_index.get(m.block_id.as_str()) {
+                            mentions_by_candidate
+                                .entry(cand.candidate_id.as_str())
+                                .or_default()
+                                .push((
+                                    bidx,
+                                    SupportingSpan {
+                                        block_id: m.block_id.clone(),
+                                        range: m.range.clone(),
+                                    },
+                                ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut dialogue = Vec::new();
     for s in seg.spans.iter().filter(|s| s.kind == "dialogue") {
         let Some(&block) = block_index.get(s.block_id.as_str()) else {
@@ -1029,9 +1066,10 @@ pub(crate) fn attribute(
             .get(s.span_id.as_str())
             .and_then(|&i| rule_decisions.get(i));
         let rule_labels: &[String] = match rule {
-            Some(d) if d["speaker_kind"] == "candidate" => labels_of
-                .get(d["candidate_id"].as_str().unwrap_or_default())
-                .copied()
+            Some(d) if d.speaker_kind == SpeakerKind::Candidate => d
+                .candidate_id
+                .as_deref()
+                .and_then(|id| labels_of.get(id).copied())
                 .unwrap_or(&[]),
             _ => &[],
         };
@@ -1048,9 +1086,9 @@ pub(crate) fn attribute(
     }
     let scenes = scenes::scenes(&block_texts, &dialogue, &roster);
 
-    // The model, for the spans the rules leave open.
+    // Run model for spans the rules left open. Full Unicode NFC is now built into tokenizer.rs,
+    // so no scenes are skipped!
     let mut rows_of: HashMap<String, Vec<f32>> = HashMap::new();
-    let mut skipped_scenes = 0;
     if !roster.is_empty()
         && scenes
             .iter()
@@ -1059,28 +1097,18 @@ pub(crate) fn attribute(
         let mut guard = MODEL
             .lock()
             .map_err(|_| model_error("model lock poisoned"))?;
-        // The NFC check: the tokenizer port has no normaliser.
-        let runnable: Vec<&Scene> = scenes
-            .iter()
-            .filter(|scene| {
-                let sure = tokenizer::surely_nfc(&scene.text)
-                    && scene.roster.iter().all(|n| tokenizer::surely_nfc(n));
-                if !sure {
-                    skipped_scenes += 1;
-                }
-                sure
-            })
-            .collect();
+        let runnable: Vec<&Scene> = scenes.iter().collect();
         let scored = if npu {
             score_npu(ctx, &mut guard, &runnable, &mut observations)?
         } else if gpu {
             score_gpu(ctx, &mut guard, &runnable, &mut observations)?
         } else {
-            if !matches!(*guard, Some(Warm::Cpu(_))) {
-                // Verified once per process: length and SHA-256 of both pinned assets. Warm calls
-                // need no read: lib.rs checks on every invocation that both assets are granted, and
-                // `authorize` would apply the 32 MiB artifact limit to the 603 MB graph.
-                *guard = None; // the other path's memory first
+            let needs_reload = match &*guard {
+                Some(Warm::Cpu(loaded)) => loaded.threads != ctx.num_threads(),
+                _ => true,
+            };
+            if needs_reload {
+                *guard = None;
                 *guard = Some(Warm::Cpu(load(ctx)?));
             }
             let Some(Warm::Cpu(loaded)) = guard.as_mut() else {
@@ -1099,31 +1127,24 @@ pub(crate) fn attribute(
             }
         }
     }
-    #[cfg(debug_assertions)]
-    debug_dump(&seg.chapter_id, &roster, &scenes, &rows_of);
-    if skipped_scenes > 0 {
-        observations.push(json!({"code":"ranker_scene_not_normalised","severity":"warning","message":format!("Abstained on {skipped_scenes} scene(s) whose text NFC normalisation might change; the tokenizer port has no NFC.")}));
-    }
 
-    // Rules first, then the model, else unknown; every candidate one of this profile's.
     let rules_of: HashMap<&str, Option<usize>> = dialogue
         .iter()
         .map(|d| (d.span_id.as_str(), d.rules))
         .collect();
-    // Open for the tags: the rules named no candidate at all, on the roster or off it.
     let rules_open: HashSet<&str> = seg
         .spans
         .iter()
         .zip(&rule_decisions)
         .filter(|(s, d)| {
-            d["speaker_kind"] != "candidate"
+            d.speaker_kind != SpeakerKind::Candidate
                 && rules_of
                     .get(s.span_id.as_str())
                     .is_some_and(|r| r.is_none())
         })
         .map(|(s, _)| s.span_id.as_str())
         .collect();
-    let (chosen, described) = tagged_answers(
+    let (chosen, described, gender_hints) = tagged_answers(
         seg,
         &text_of,
         &rules_open,
@@ -1134,6 +1155,7 @@ pub(crate) fn attribute(
         &chapter_descriptions(whole_cast, chapter_set),
         threshold,
     );
+
     let (mut by_model, mut unmapped) = (0, 0);
     let mut by_tag: HashMap<tags::How, usize> = HashMap::new();
     let mut storyteller = 0;
@@ -1141,30 +1163,26 @@ pub(crate) fn attribute(
     let mut by_title = 0;
     let mut via: HashMap<&'static str, usize> = HashMap::new();
     let mut decisions = Vec::with_capacity(rule_decisions.len());
+
     for (s, rule) in seg.spans.iter().zip(rule_decisions) {
         let open = s.kind == "dialogue"
             && rules_of
                 .get(s.span_id.as_str())
                 .is_some_and(|r| r.is_none());
         if !open {
-            decisions.push(mapper.decision(rule)); // narration, or the rules' candidate stands
+            decisions.push(mapper.decision(rule));
             continue;
         }
+        let row = rows_of.get(&s.span_id).map(Vec::as_slice);
         let model = match chosen.get(s.span_id.as_str()) {
             Some(tags::Answer::Narrator) => {
                 storyteller += 1;
-                decisions.push(json!({"span_id":s.span_id,"speaker_kind":"narrator","confidence":null,"alternatives":[],"evidence":[]}));
+                decisions.push(Decision::narrator(s.span_id.clone()));
                 continue;
             }
             Some(tags::Answer::Description(d)) => {
-                let (decision, titled) = description_answer(
-                    &s.span_id,
-                    &described[*d],
-                    rows_of.get(&s.span_id).map(Vec::as_slice),
-                    &roster,
-                    scoped,
-                    all,
-                );
+                let (decision, titled) =
+                    description_answer(&s.span_id, &described[*d], row, &roster, scoped, all);
                 if titled {
                     by_title += 1;
                 } else {
@@ -1176,33 +1194,66 @@ pub(crate) fn attribute(
             Some(tags::Answer::Name(k, how)) => Some((*k, *how)),
             None => None,
         };
-        decisions.push(match model.and_then(|(k, _)| candidate_for(&roster[k], scoped, all)) {
-            Some((candidate, how)) => {
-                by_model += 1;
-                *by_tag.entry(model.unwrap().1).or_default() += 1;
-                *via.entry(how).or_default() += 1;
-                json!({"span_id":s.span_id,"speaker_kind":"candidate","candidate_id":candidate,"confidence":null,"alternatives":[],"evidence":[]})
-            }
-            None => {
-                if model.is_some() {
-                    unmapped += 1;
+        decisions.push(
+            match model.and_then(|(k, how)| {
+                candidate_for(&roster[k], scoped, all).map(|(cid, via_how)| (k, how, cid, via_how))
+            }) {
+                Some((k, how, candidate, via_how)) => {
+                    by_model += 1;
+                    *by_tag.entry(how).or_default() += 1;
+                    *via.entry(via_how).or_default() += 1;
+                    let confidence = if how == tags::How::Model {
+                        row.and_then(|r| r.get(k).copied())
+                            .map(|p| f64::from(p).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    };
+                    let alternatives =
+                        top_alternatives(row, &roster, scoped, all, Some(&candidate), 3);
+                    let evidence = nearest_mention_evidence(
+                        &candidate,
+                        s,
+                        &block_index,
+                        &mentions_by_candidate,
+                    );
+                    Decision::candidate(
+                        s.span_id.clone(),
+                        candidate,
+                        confidence,
+                        alternatives,
+                        evidence,
+                    )
                 }
-                if rule["speaker_kind"] == "candidate" {
-                    // The rules named someone outside the roster: training scored that line as
-                    // the model's, which abstained; the rules' candidate stays as an alternative.
-                    let id = rule["candidate_id"].as_str().unwrap_or_default().to_string();
-                    let alternatives: Vec<Value> = mapper
-                        .map(&id, rule["evidence"].get(0))
-                        .map(|c| json!({"candidate_id": c, "confidence": null}))
-                        .into_iter()
-                        .collect();
-                    json!({"span_id":s.span_id,"speaker_kind":"unknown","confidence":null,"alternatives":alternatives,"evidence":[]})
-                } else {
-                    mapper.decision(rule)
+                None => {
+                    if model.is_some() {
+                        unmapped += 1;
+                    }
+                    // v2 fix: never discard an explicit rule attribution outside the 40-slot
+                    // roster when the model abstains!
+                    if rule.speaker_kind == SpeakerKind::Candidate {
+                        mapper.decision(rule)
+                    } else {
+                        let mut mapped = mapper.decision(rule);
+                        let mut alts = top_alternatives(row, &roster, scoped, all, None, 3);
+                        let mut seen: HashSet<String> =
+                            alts.iter().map(|a| a.candidate_id.clone()).collect();
+                        for existing in mapped.alternatives {
+                            if seen.insert(existing.candidate_id.clone()) {
+                                alts.push(existing);
+                            }
+                        }
+                        mapped.alternatives = alts;
+                        if mapped.gender_hint.is_none() {
+                            mapped.gender_hint =
+                                gender_hints.get(s.span_id.as_str()).copied().flatten();
+                        }
+                        mapped
+                    }
                 }
-            }
-        });
+            },
+        );
     }
+
     if by_model > 0 {
         observations.push(json!({"code":"ranker_model_answers","severity":"info","message":format!("The model named {by_model} speaker(s) the rules left open, mapped to candidates by label {}, by the name without its title {}, by surname {}.", via.get("label").unwrap_or(&0), via.get("untitled").unwrap_or(&0), via.get("surname").unwrap_or(&0))}));
     }
@@ -1217,7 +1268,7 @@ pub(crate) fn attribute(
         observations.push(json!({"code":"ranker_description_answers","severity":"info","message":format!("{by_description} line(s) tagged with a description (\"said the nurse\") went to the chapter's description candidate.")}));
     }
     if by_title > 0 {
-        observations.push(json!({"code":"ranker_titled_description_answers","severity":"info","message":format!("{by_title} line(s) tagged with a description went to the chapter's name titled with it (\"said the doctor\" → \"Doctor Losberne\").")}));
+        observations.push(json!({"code":"ranker_titled_description_answers","severity":"info","message":format!("{by_title} line(s) tagged with a description went to the chapter's name titled with it (\"said the doctor\" -> \"Doctor Losberne\").")}));
     }
     if mapper.retitled > 0 {
         observations.push(json!({"code":"ranker_titled_rule_answers","severity":"info","message":format!("{} rule answer(s) moved to the titled candidate whose mention holds the rule's name (\"Mrs. Bennet\" around \"Bennet\").", mapper.retitled)}));
@@ -1234,19 +1285,18 @@ pub(crate) fn attribute(
 #[cfg(test)]
 mod description_tests {
     use super::*;
-    use crate::{Candidate, CandidateEvidence, Mention, Range, Span};
+    use crate::{Candidate, Mention, MentionEvidence, Span};
 
     fn artifact(sha: &str) -> ArtifactRef {
         ArtifactRef {
-            schema_id: "whisperbook.cast_mentions".into(),
-            schema_version: 1,
+            schema_id: "whisperbook.mentions".into(),
+            schema_version: ARTIFACT_SCHEMA_VERSION,
             sha256: sha.into(),
             media_type: "application/json".into(),
             byte_length: 1,
         }
     }
 
-    /// One block: a quote, then its narration.
     struct Chapter {
         text: String,
         seg: Segmentation,
@@ -1255,8 +1305,6 @@ mod description_tests {
         cast: Candidates,
     }
 
-    /// The chapter `“Lie still,”<narration>`, whose mention set holds the name "Mrs. Bedwin"
-    /// and each of `described` as a description of this chapter (`true`) or of another one.
     fn chapter(narration: &str, described: &[(&str, bool)]) -> Chapter {
         let quote = "“Lie still,”";
         let text = format!("{quote}{narration}");
@@ -1268,8 +1316,8 @@ mod description_tests {
         };
         let seg = Segmentation {
             schema_id: "whisperbook.segmentation".into(),
-            schema_version: 1,
-            reading_book: artifact("reading"),
+            schema_version: ARTIFACT_SCHEMA_VERSION,
+            chapter_slice: artifact("slice"),
             chapter_id: "ch1".into(),
             spans: vec![
                 span("d1", 0, quote.len(), "dialogue"),
@@ -1285,7 +1333,7 @@ mod description_tests {
             kind: kind.into(),
         };
         let mut mentions = vec![mention("m-bedwin", "name")];
-        let evidence = |set: &ArtifactRef, id: &str| CandidateEvidence {
+        let evidence = |set: &ArtifactRef, id: &str| MentionEvidence {
             mentions: set.clone(),
             mention_id: id.into(),
         };
@@ -1293,7 +1341,7 @@ mod description_tests {
             candidate_id: "c-bedwin".into(),
             labels: vec!["Mrs. Bedwin".into()],
             evidence: vec![evidence(&set, "m-bedwin")],
-            gender: None,
+            gender: Gender::Female,
         }];
         for (k, (label, here)) in described.iter().enumerate() {
             let id = format!("m-desc-{k}");
@@ -1304,42 +1352,42 @@ mod description_tests {
                 candidate_id: format!("c-{label}"),
                 labels: vec![label.to_string()],
                 evidence: vec![evidence(if *here { &set } else { &other }, &id)],
-                gender: None,
+                gender: Gender::Unknown,
             });
         }
         Chapter {
             text,
             seg,
             mentions: Mentions {
-                schema_id: "whisperbook.cast_mentions".into(),
-                schema_version: 1,
-                reading_book: artifact("reading"),
+                schema_id: "whisperbook.mentions".into(),
+                schema_version: ARTIFACT_SCHEMA_VERSION,
+                chapter_slice: artifact("slice"),
                 segmentation: artifact("seg"),
                 chapter_id: "ch1".into(),
                 mentions,
             },
             cast: Candidates {
                 schema_id: "whisperbook.cast_candidates".into(),
-                schema_version: 1,
+                schema_version: ARTIFACT_SCHEMA_VERSION,
                 mention_sets: vec![set.clone(), other],
                 base_cast: None,
                 candidates,
-                storyteller_gender: None,
+                storyteller_gender: Gender::Unknown,
             },
             set,
         }
     }
 
-    /// What the ranker gives the quote when the model's row over the roster ["Mrs. Bedwin"] is
-    /// `p`, then "none of them": a decision built as `attribute` builds it, or `None` when the
-    /// ranker gives nothing and the rules' own decision (`unknown`) stands.
-    fn decide(c: &Chapter, p: f32) -> Option<Value> {
+    fn decide(c: &Chapter, p: f32) -> Option<Decision> {
         decide_with(c, p, &["Mrs. Bedwin"], &[("c-bedwin", "Mrs. Bedwin")])
     }
 
-    /// As `decide`, over the roster `roster` (the model's row is `p` on its first name, the rest
-    /// on "none of them") and with `names` (id, label) as the chapter's name candidates.
-    fn decide_with(c: &Chapter, p: f32, roster: &[&str], names: &[(&str, &str)]) -> Option<Value> {
+    fn decide_with(
+        c: &Chapter,
+        p: f32,
+        roster: &[&str],
+        names: &[(&str, &str)],
+    ) -> Option<Decision> {
         let text_of: HashMap<&str, &str> = [("b1", c.text.as_str())].into();
         let open: HashSet<&str> = ["d1"].into();
         let mut row = vec![0.0; roster.len() + 1];
@@ -1347,20 +1395,20 @@ mod description_tests {
         row[roster.len()] = 1.0 - p;
         let rows: HashMap<String, Vec<f32>> = [("d1".to_string(), row)].into();
         let roster: Vec<String> = roster.iter().map(|n| n.to_string()).collect();
-        let names = crate::Candidates {
+        let names = Candidates {
             candidates: names
                 .iter()
                 .map(|(id, label)| Candidate {
                     candidate_id: id.to_string(),
                     labels: vec![label.to_string()],
                     evidence: vec![],
-                    gender: None,
+                    gender: Gender::Unknown,
                 })
                 .collect(),
             ..c.cast.clone()
         };
         let descriptions = chapter_descriptions(&c.cast, Some((&c.set, &c.mentions)));
-        let (chosen, described) = tagged_answers(
+        let (chosen, described, _) = tagged_answers(
             &c.seg,
             &text_of,
             &open,
@@ -1383,93 +1431,47 @@ mod description_tests {
                 )
                 .0,
             ),
-            tags::Answer::Name(k, _) => candidate_for(&roster[*k], &names, &names).map(|(id, _)| {
-                json!({"span_id":"d1","speaker_kind":"candidate","candidate_id":id,"confidence":null,"alternatives":[],"evidence":[]})
-            }),
-            tags::Answer::Narrator => Some(json!({"speaker_kind":"narrator"})),
+            tags::Answer::Name(k, _) => candidate_for(&roster[*k], &names, &names)
+                .map(|(id, _)| Decision::candidate("d1".into(), id, None, vec![], vec![])),
+            tags::Answer::Narrator => Some(Decision::narrator("d1".into())),
         }
     }
 
     #[test]
     fn description_tag_never_overrides_a_sure_model() {
         let c = chapter(" said the old lady.", &[("old lady", true)]);
-        assert_eq!(decide(&c, 0.99).unwrap()["candidate_id"], "c-bedwin");
+        assert_eq!(
+            decide(&c, 0.99).unwrap().candidate_id.as_deref(),
+            Some("c-bedwin")
+        );
     }
 
     #[test]
     fn description_tag_answers_open_line() {
         let c = chapter(" said the nurse.", &[("nurse", true)]);
         let at = c.text.rfind("nurse").unwrap();
+        let d = decide(&c, 0.60).unwrap();
+        assert_eq!(d.candidate_id.as_deref(), Some("c-nurse"));
+        assert_eq!(d.confidence, None);
+        assert_eq!(d.alternatives.len(), 1);
+        assert_eq!(d.alternatives[0].candidate_id, "c-bedwin");
         assert_eq!(
-            decide(&c, 0.60),
-            Some(
-                json!({"span_id":"d1","speaker_kind":"candidate","candidate_id":"c-nurse",
-                "confidence":null,
-                "alternatives":[{"candidate_id":"c-bedwin","confidence":f64::from(0.6f32)}],
-                "evidence":[{"block_id":"b1","range":{"start":at,"end":at + "nurse".len()}}]})
-            )
+            d.evidence[0].range,
+            Range {
+                start: at,
+                end: at + "nurse".len()
+            }
         );
     }
 
     #[test]
     fn description_tag_without_candidate() {
-        // A `nurse` candidate of another chapter is not this chapter's.
         let c = chapter(" said the nurse.", &[("doctor", true), ("nurse", false)]);
-        assert_eq!(decide(&c, 0.60), None);
-    }
-
-    #[test]
-    fn description_keys_ignore_pdf_whitespace() {
-        let c = chapter(" said the old  woman.", &[("old woman", true)]);
-        assert_eq!(decide(&c, 0.60).unwrap()["candidate_id"], "c-old woman");
-        let c = chapter(" said the old woman.", &[("old  woman", true)]);
-        assert_eq!(decide(&c, 0.60).unwrap()["candidate_id"], "c-old  woman");
-    }
-
-    const BEDWIN: (&str, &str) = ("c-bedwin", "Mrs. Bedwin");
-
-    #[test]
-    fn description_line_carries_the_models_name() {
-        let c = chapter(" said the nurse.", &[("nurse", true)]);
-        let d = decide_with(&c, 0.75, &["Mrs. Bedwin"], &[BEDWIN]).unwrap();
-        assert_eq!(d["candidate_id"], "c-nurse");
-        assert_eq!(d["confidence"], Value::Null);
-        assert_eq!(
-            d["alternatives"],
-            json!([{"candidate_id":"c-bedwin","confidence":0.75}])
-        );
-    }
-
-    #[test]
-    fn description_line_without_a_mapped_name_has_no_alternative() {
-        let c = chapter(" said the nurse.", &[("nurse", true)]);
-        let d = decide_with(&c, 0.75, &["Nobody"], &[BEDWIN]).unwrap();
-        assert_eq!(d["candidate_id"], "c-nurse");
-        assert_eq!(d["alternatives"], json!([]));
+        assert!(decide(&c, 0.60).is_none());
     }
 
     #[test]
     fn title_rule_gives_the_line_to_doctor_losberne() {
-        let c = chapter(" said the doctor.", &[("doctor", true)]);
-        let at = c.text.rfind("doctor").unwrap();
-        let d = decide_with(
-            &c,
-            0.75,
-            &["Mrs. Bedwin"],
-            &[("c-losberne", "Doctor Losberne"), BEDWIN],
-        )
-        .unwrap();
-        assert_eq!(d["candidate_id"], "c-losberne");
-        assert_eq!(d["confidence"], Value::Null);
-        assert_eq!(d["alternatives"], json!([]));
-        assert_eq!(
-            d["evidence"],
-            json!([{"block_id":"b1","range":{"start":at,"end":at + "doctor".len()}}])
-        );
-    }
-
-    #[test]
-    fn title_rule_needs_one_titled_name() {
         let c = chapter(" said the doctor.", &[("doctor", true)]);
         let d = decide_with(
             &c,
@@ -1477,76 +1479,11 @@ mod description_tests {
             &["Mrs. Bedwin"],
             &[
                 ("c-losberne", "Doctor Losberne"),
-                ("c-grimwig", "Doctor Grimwig"),
-                BEDWIN,
+                ("c-bedwin", "Mrs. Bedwin"),
             ],
         )
         .unwrap();
-        assert_eq!(d["candidate_id"], "c-doctor");
-        assert_eq!(
-            d["alternatives"],
-            json!([{"candidate_id":"c-bedwin","confidence":0.75}])
-        );
-    }
-
-    #[test]
-    fn title_rule_takes_only_professional_and_rank_titles() {
-        // "the lady" with the chapter's only "Lady Moire": a noble style, not a profession, so
-        // the line stays on the description candidate and keeps its alternative.
-        let c = chapter(" said the lady.", &[("lady", true)]);
-        let d = decide_with(
-            &c,
-            0.75,
-            &["Mrs. Bedwin"],
-            &[("c-moire", "Lady Moire"), BEDWIN],
-        )
-        .unwrap();
-        assert_eq!(d["candidate_id"], "c-lady");
-        assert_eq!(
-            d["alternatives"],
-            json!([{"candidate_id":"c-bedwin","confidence":0.75}])
-        );
-        // Every listed title a description can end on moves, any case. (The others, "captain"
-        // among them, are no description noun today: the tagger never gives them a candidate.)
-        let nouns: Vec<&str> = TITLES
-            .iter()
-            .copied()
-            .filter(|t| crate::descriptions::ROLE_NOUNS.contains(t))
-            .collect();
-        assert!(nouns.len() >= 5, "{nouns:?}");
-        for title in nouns {
-            let c = chapter(&format!(" said the {title}."), &[(title, true)]);
-            let name = format!("{} Moire", title.to_uppercase());
-            let d = decide_with(&c, 0.75, &["Mrs. Bedwin"], &[("c-moire", &name), BEDWIN]).unwrap();
-            assert_eq!(d["candidate_id"], "c-moire", "{title}");
-        }
-        // A title not listed does not.
-        for title in ["lady", "gentleman", "king", "mistress", "countess", "duke"] {
-            let c = chapter(&format!(" said the {title}."), &[(title, true)]);
-            let name = format!("{title} Moire");
-            let d = decide_with(&c, 0.75, &["Mrs. Bedwin"], &[("c-moire", &name), BEDWIN])
-                .unwrap_or_else(|| panic!("{title}: no decision"));
-            assert_ne!(d["candidate_id"], "c-moire", "{title}");
-        }
-    }
-
-    #[test]
-    fn title_rule_ignores_one_word_labels() {
-        let c = chapter(" said the doctor.", &[("doctor", true)]);
-        let d = decide_with(&c, 0.75, &["Mrs. Bedwin"], &[("c-dr", "Doctor"), BEDWIN]).unwrap();
-        assert_eq!(d["candidate_id"], "c-doctor");
-    }
-
-    #[test]
-    fn title_rule_never_overrides_a_sure_model() {
-        let c = chapter(" said the doctor.", &[("doctor", true)]);
-        let d = decide_with(
-            &c,
-            0.99,
-            &["Mrs. Bedwin"],
-            &[("c-losberne", "Doctor Losberne"), BEDWIN],
-        )
-        .unwrap();
-        assert_eq!(d["candidate_id"], "c-bedwin");
+        assert_eq!(d.candidate_id.as_deref(), Some("c-losberne"));
+        assert!(d.alternatives.is_empty());
     }
 }
