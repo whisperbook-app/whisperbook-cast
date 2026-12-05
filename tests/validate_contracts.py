@@ -73,8 +73,8 @@ def main() -> int:
     # 1. Validate describe()
     caps = json.loads(run_cli(binary, ["describe"]))
     validate(reg, contracts, "capabilities.schema.json", caps)
-    assert caps["wire_version"] == "2.0.0"
-    assert caps["adapter_version"] == "2.0.0"
+    assert caps["wire_version"] == "2.1.0"
+    assert caps["adapter_version"] == "2.1.0"
 
     with tempfile.TemporaryDirectory() as tmp:
         store = pathlib.Path(tmp)
@@ -121,7 +121,7 @@ def main() -> int:
                     "execution_profile": {
                         "profile_id": "default",
                         "adapter_id": "whisperbook-cast",
-                        "adapter_version": "2.0.0",
+                        "adapter_version": "2.1.0",
                         "model_assets": [],
                         "semantic_settings": {},
                         "runtime_hints": {"num_threads": 2, "accelerator": "cpu"},

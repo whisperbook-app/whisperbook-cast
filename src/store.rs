@@ -71,6 +71,7 @@ fn store_limits_for(limits: Option<&Limits>) -> StoreLimits {
         if let Some(max_in) = l.max_input_bytes {
             sl.max_input_bytes = max_in;
             sl.max_stream_bytes = sl.max_stream_bytes.min(max_in);
+            sl.max_model_bytes = sl.max_model_bytes.min(max_in);
         }
         if let Some(max_out) = l.max_output_bytes {
             sl.max_output_bytes = max_out;
