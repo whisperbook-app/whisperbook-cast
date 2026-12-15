@@ -1,33 +1,24 @@
 //! Gender of each candidate, and of a first-person storyteller, from the book's own text
-//! (`cast.candidate_gender.v1`, cast_candidates version 2).
+//! (`whisperbook.cast_candidates` v2).
 //!
 //! The contract asks for `unknown` whenever the text does not decide, so every cue here is
 //! one a reader would point at: a title or a kin noun written against the name ("Mrs.
 //! Bennet", "my brother Random"), an apposition ("Flora, my sister"), and a subject pronoun
 //! that follows a name opening its sentence ("Random stood. He..."). Nothing is read from
 //! the name itself or from any list of first names. A candidate whose explicit cues
-//! disagree ("Mr. Bennet" and "Mrs. Bennet" share the whole-book key "bennet") is
-//! `unknown`, and pronouns decide only by a clear majority.
-use crate::rules::BookIndex;
-use crate::{ArtifactRef, Candidates, Mention, Mentions, ReadingBook, Span};
+//! disagree is `unknown`, and pronouns decide only by a clear majority.
+use crate::rules::SliceIndex;
+use crate::{ArtifactRef, Candidates, ChapterSlice, Gender, Mention, Mentions, Span};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use unicode_normalization::UnicodeNormalization;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Gender {
-    Female,
-    Male,
-    Unknown,
-}
-
-/// One mention set's text: the reading (a book, or a slice's one-chapter view) and the
-/// segmentation its mentions were found in.
+/// One mention set's text: the analysed chapter slice and the segmentation its mentions were
+/// found in.
 pub(crate) struct SetText<'a> {
-    pub(crate) book: &'a ReadingBook,
-    pub(crate) index: &'a BookIndex,
+    pub(crate) slice: &'a ChapterSlice,
+    pub(crate) index: &'a SliceIndex,
     pub(crate) spans: &'a [Span],
 }
 
@@ -595,7 +586,7 @@ fn group<'a>(set: &'a Mentions, text: &SetText<'a>) -> Grouped<'a> {
 
 /// The tally of one name mention's cues.
 fn mention_tally(text: &SetText<'_>, grouped: &Grouped<'_>, m: &Mention, tally: &mut Tally) {
-    let Some(block) = text.index.block(text.book, &m.block_id) else {
+    let Some(block) = text.index.block(text.slice, &m.block_id) else {
         return;
     };
     if m.range.end > block.text.len() || !block.text.is_char_boundary(m.range.start) {
@@ -646,19 +637,15 @@ pub(crate) fn annotate(
         .collect();
     let position: HashMap<&ArtifactRef, usize> =
         sets.iter().enumerate().map(|(i, (r, _))| (r, i)).collect();
-    // Whole-book mode keeps one candidate per chapter and name; what the text says of a
-    // name is read across the proposal, as slice mode groups it, so "Random" has one
-    // gender in every chapter. Mixed explicit cues still give unknown.
-    // A whole-book description ("nurse") keeps a tally of its own: it is never the named
+    // A description candidate ("nurse") always keeps a tally of its own: it is never the named
     // person whose label reads the same ("Nurse"), and must not change that person's gender.
     let key = |candidate: &crate::Candidate| {
         let described = candidate.evidence.first().is_some_and(|e| {
             position.get(&e.mentions).is_some_and(|&i| {
-                sets[i].0.schema_version == 1
-                    && grouped[i]
-                        .by_id
-                        .get(e.mention_id.as_str())
-                        .is_some_and(|m| m.kind == "description")
+                grouped[i]
+                    .by_id
+                    .get(e.mention_id.as_str())
+                    .is_some_and(|m| m.kind == "description")
             })
         });
         if described {
@@ -681,14 +668,14 @@ pub(crate) fn annotate(
         }
     }
     for (candidate, key) in candidates.candidates.iter_mut().zip(&keys) {
-        candidate.gender = Some(if candidate.labels.iter().all(|l| not_a_name(l)) {
+        candidate.gender = if candidate.labels.iter().all(|l| not_a_name(l)) {
             Gender::Unknown
         } else {
             tallies[key].decide(2)
-        });
+        };
     }
-    candidates.storyteller_gender = Some(storyteller(texts, &grouped).decide(3));
-    candidates.schema_version = 2;
+    candidates.storyteller_gender = storyteller(texts, &grouped).decide(3);
+    candidates.schema_version = whisperbook_wire::ARTIFACT_SCHEMA_VERSION;
 }
 
 /// A capitalised word that whole-book mode proposes but that names no one: a sentence
@@ -897,7 +884,11 @@ const OPENERS: [&str; 161] = [
 /// What candidates share a tally by: their written name, case aside, or for a candidate
 /// with several labels, all of them.
 fn name_key(candidate: &crate::Candidate) -> String {
-    let mut labels: Vec<String> = candidate.labels.iter().map(|l| l.to_lowercase()).collect();
+    let mut labels: Vec<String> = candidate
+        .labels
+        .iter()
+        .map(|l| l.nfc().collect::<String>().to_lowercase())
+        .collect();
     labels.sort();
     labels.dedup();
     labels.join("\u{1f}")
@@ -1046,10 +1037,10 @@ fn storyteller(texts: &[SetText<'_>], grouped: &[Grouped<'_>]) -> Tally {
     let mut seen = std::collections::HashSet::new();
     for (i, text) in texts.iter().enumerate() {
         for (block_id, spans) in &grouped[i].spans {
-            if !seen.insert((text.book as *const ReadingBook, *block_id)) {
+            if !seen.insert((text.slice as *const ChapterSlice, *block_id)) {
                 continue;
             }
-            let Some(block) = text.index.block(text.book, block_id) else {
+            let Some(block) = text.index.block(text.slice, block_id) else {
                 continue;
             };
             for (k, span) in spans.iter().enumerate() {

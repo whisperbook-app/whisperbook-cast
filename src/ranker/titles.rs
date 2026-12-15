@@ -47,6 +47,15 @@ pub(crate) fn extend(
 ) -> Vec<Mention> {
     let mut drop = vec![false; mentions.len()];
     let mut joined: Vec<Option<usize>> = vec![None; mentions.len()];
+    // Group mention indices by block in O(M) instead of scanning all mentions per mention (O(M^2)).
+    let mut by_block: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, m) in mentions.iter().enumerate() {
+        by_block.entry(m.block_id.as_str()).or_default().push(idx);
+    }
+    for indices in by_block.values_mut() {
+        indices.sort_by_key(|&i| (mentions[i].range.end, mentions[i].range.start));
+    }
     for (j, m) in mentions.iter().enumerate() {
         if m.kind != "name" || ABBREVIATED.contains(&m.text.as_str()) {
             continue;
@@ -54,16 +63,19 @@ pub(crate) fn extend(
         let Some(text) = block_text(&m.block_id) else {
             continue;
         };
-        // The closest preceding mention in the block must be the title itself.
-        let before = mentions
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.block_id == m.block_id && t.range.end <= m.range.start)
-            .max_by_key(|(_, t)| t.range.end);
-        if let Some((i, t)) = before {
-            if !drop[i] && joins(t, m, &text) && one_span(&m.block_id, t.range.start, m.range.end) {
-                drop[i] = true;
-                joined[j] = Some(i);
+        // Find the closest preceding mention in this block via binary search: O(log M_block).
+        let Some(indices) = by_block.get(m.block_id.as_str()) else {
+            continue;
+        };
+        let pos = indices.partition_point(|&i| mentions[i].range.end <= m.range.start);
+        if let Some(prev_idx) = pos.checked_sub(1).map(|k| indices[k]) {
+            let t = &mentions[prev_idx];
+            if !drop[prev_idx]
+                && joins(t, m, &text)
+                && one_span(&m.block_id, t.range.start, m.range.end)
+            {
+                drop[prev_idx] = true;
+                joined[j] = Some(prev_idx);
             }
         }
     }
@@ -101,7 +113,7 @@ fn split(text: &str) -> Option<(&'static str, usize)> {
 /// Cast's default mention set, from one made under this profile. Descriptions ("a nurse") are
 /// this profile's too and go: the default set has none.
 pub(crate) fn strip(set: &Mentions) -> Mentions {
-    let sha = &set.reading_book.sha256;
+    let sha = &set.chapter_slice.sha256;
     let mut out = set.clone();
     out.mentions = Vec::with_capacity(set.mentions.len());
     for m in &set.mentions {
@@ -214,17 +226,17 @@ mod tests {
         );
         let set = Mentions {
             schema_id: "whisperbook.mentions".into(),
-            schema_version: 1,
-            reading_book: crate::ArtifactRef {
-                schema_id: "whisperbook.reading_book".into(),
-                schema_version: 1,
+            schema_version: 2,
+            chapter_slice: crate::ArtifactRef {
+                schema_id: "whisperbook.chapter_slice".into(),
+                schema_version: 2,
                 sha256: "book".into(),
                 media_type: "application/json".into(),
                 byte_length: 1,
             },
             segmentation: crate::ArtifactRef {
                 schema_id: "whisperbook.segmentation".into(),
-                schema_version: 1,
+                schema_version: 2,
                 sha256: "seg".into(),
                 media_type: "application/json".into(),
                 byte_length: 1,

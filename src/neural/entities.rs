@@ -26,7 +26,11 @@ pub(super) fn contains_label(text: &str, c: &Candidate) -> bool {
         })
     })
 }
-fn source<'a>(b: &'a ReadingBook, s: &'a Segmentation, ids: &BTreeSet<usize>) -> Vec<Evidence<'a>> {
+fn source<'a>(
+    b: &'a ChapterSlice,
+    s: &'a Segmentation,
+    ids: &BTreeSet<usize>,
+) -> Vec<Evidence<'a>> {
     ids.iter()
         .map(|&i| {
             let span = &s.spans[i];
@@ -170,7 +174,7 @@ fn validate(
 }
 fn classify(
     i: &Inference<'_>,
-    b: &ReadingBook,
+    b: &ChapterSlice,
     s: &Segmentation,
     c: &Candidates,
     indices: &[usize],
@@ -238,7 +242,7 @@ fn classify(
 // A bare capitalized name/state never establishes a character. These bounded
 // linguistic classes intentionally trade coverage for reviewable abstention.
 fn source_policy(
-    book: &ReadingBook,
+    book: &ChapterSlice,
     segmentation: &Segmentation,
     candidate: &Candidate,
 ) -> Option<&'static str> {
@@ -290,7 +294,7 @@ fn source_policy(
 
 pub(super) fn filter(
     i: &Inference<'_>,
-    b: &ReadingBook,
+    b: &ChapterSlice,
     s: &Segmentation,
     c: &Candidates,
 ) -> Result<Filtered, Error> {
@@ -369,7 +373,7 @@ mod tests {
         ];
         let c = Candidates {
             schema_id: "whisperbook.cast_candidates".into(),
-            schema_version: 1,
+            schema_version: ARTIFACT_SCHEMA_VERSION,
             mention_sets: vec![],
             base_cast: None,
             candidates: vec![
@@ -377,16 +381,16 @@ mod tests {
                     candidate_id: "original-mira".into(),
                     labels: vec!["Mira".into()],
                     evidence: vec![],
-                    gender: None,
+                    gender: Gender::Unknown,
                 },
                 Candidate {
                     candidate_id: "original-idris".into(),
                     labels: vec!["Idris".into()],
                     evidence: vec![],
-                    gender: None,
+                    gender: Gender::Unknown,
                 },
             ],
-            storyteller_gender: None,
+            storyteller_gender: Gender::Unknown,
         };
         let retained = validate(
             r#"{"entities":[{"evidence":["N1"],"identity_ambiguous":false,"id":"C1"}]}"#,
@@ -423,10 +427,36 @@ mod tests {
             ("en","Tom nodded.","Tom",None),
             ("fr","Tom hocha la tête.","Tom",None),
         ] {
-            let dummy=model_ref();
-            let book=ReadingBook{schema_id:"whisperbook.reading_book".into(),schema_version:1,raw_book:dummy.clone(),source_map:vec![],language:language.into(),chapters:vec![Chapter{chapter_id:"ch".into(),title:"".into(),block_ids:vec!["b".into()]}],blocks:vec![Block{block_id:"b".into(),text:text.into(),role:"narration".into(),source_ranges:vec![]}],coverage:json!({"status":"partial"})};
-            let segmentation=Segmentation{schema_id:"whisperbook.segmentation".into(),schema_version:1,reading_book:dummy,chapter_id:"ch".into(),spans:rules::segment(&book,"ch").unwrap()};
-            let candidate=Candidate{candidate_id:"candidate".into(),labels:vec![label.into()],evidence:vec![], gender: None,};
+            let dummy = model_ref();
+            let book = ChapterSlice {
+                schema_id: "whisperbook.chapter_slice".into(),
+                schema_version: ARTIFACT_SCHEMA_VERSION,
+                chapter_id: "ch".into(),
+                title: "".into(),
+                language: language.into(),
+                extent: "chapter".into(),
+                blocks: vec![SliceBlock {
+                    block_id: "b".into(),
+                    text: text.into(),
+                    role: "narration".into(),
+                    language: None,
+                    language_ranges: None,
+                    style_ranges: None,
+                }],
+            };
+            let segmentation = Segmentation {
+                schema_id: "whisperbook.segmentation".into(),
+                schema_version: ARTIFACT_SCHEMA_VERSION,
+                chapter_slice: dummy,
+                chapter_id: "ch".into(),
+                spans: rules::segment(&book, "ch").unwrap(),
+            };
+            let candidate = Candidate {
+                candidate_id: "candidate".into(),
+                labels: vec![label.into()],
+                evidence: vec![],
+                gender: Gender::Unknown,
+            };
             assert_eq!(source_policy(&book,&segmentation,&candidate),expected,"{text}");
         }
     }
@@ -445,16 +475,16 @@ mod tests {
         }];
         let candidates = Candidates {
             schema_id: "whisperbook.cast_candidates".into(),
-            schema_version: 1,
+            schema_version: ARTIFACT_SCHEMA_VERSION,
             mention_sets: vec![],
             base_cast: None,
             candidates: vec![Candidate {
                 candidate_id: "catherine".into(),
                 labels: vec!["Catherine".into()],
                 evidence: vec![],
-                gender: None,
+                gender: Gender::Unknown,
             }],
-            storyteller_gender: None,
+            storyteller_gender: Gender::Unknown,
         };
         let selection = validate(
             r#"{"entities":[{"evidence":["N0"],"identity_ambiguous":true,"id":"C0"}]}"#,
@@ -482,7 +512,7 @@ mod tests {
         }];
         let candidates = Candidates {
             schema_id: "whisperbook.cast_candidates".into(),
-            schema_version: 1,
+            schema_version: ARTIFACT_SCHEMA_VERSION,
             mention_sets: vec![],
             base_cast: None,
             candidates: vec![
@@ -490,16 +520,16 @@ mod tests {
                     candidate_id: "mira".into(),
                     labels: vec!["Mira".into()],
                     evidence: vec![],
-                    gender: None,
+                    gender: Gender::Unknown,
                 },
                 Candidate {
                     candidate_id: "idris".into(),
                     labels: vec!["Idris".into()],
                     evidence: vec![],
-                    gender: None,
+                    gender: Gender::Unknown,
                 },
             ],
-            storyteller_gender: None,
+            storyteller_gender: Gender::Unknown,
         };
         assert_eq!(
             validate(

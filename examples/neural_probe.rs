@@ -9,8 +9,8 @@ fn main() {
     let ctx = ExecutionContext::new(root, vec![neural_model_ref()]).unwrap();
     let engine = NeuralEngine { context: &ctx };
     let dummy = ArtifactRef {
-        schema_id: "whisperbook.reading_book".into(),
-        schema_version: 1,
+        schema_id: "whisperbook.chapter_slice".into(),
+        schema_version: ARTIFACT_SCHEMA_VERSION,
         sha256: "a".repeat(64),
         media_type: "application/json".into(),
         byte_length: 1,
@@ -25,12 +25,40 @@ fn main() {
         ("en","Rose greeted Hope. \"we should leave,\" Rose announced.",Some("Rose")),
         ("fr","Blanche salua Fleur. « nous partons », déclara Fleur.",Some("Fleur")),
     ] {
-        let book=ReadingBook{schema_id:"whisperbook.reading_book".into(),schema_version:1,raw_book:dummy.clone(),source_map:vec![],language:language.into(),chapters:vec![Chapter{chapter_id:"ch".into(),title:"Authored neural probe".into(),block_ids:vec!["b".into()]}],blocks:vec![Block{block_id:"b".into(),text:text.into(),role:"narration".into(),source_ranges:vec![]}],coverage:json!({"status":"complete"})};
-        let seg=Segmentation{schema_id:"whisperbook.segmentation".into(),schema_version:1,reading_book:dummy.clone(),chapter_id:"ch".into(),spans:engine.segment(&book,"ch").unwrap()};
-        let mentions=Mentions{schema_id:"whisperbook.mentions".into(),schema_version:1,reading_book:dummy.clone(),segmentation:dummy.clone(),chapter_id:"ch".into(),mentions:engine.mentions(&book,&seg).unwrap()};
-        let candidates=engine.reconcile(vec![(dummy.clone(),mentions)]).unwrap();
-        let began=Instant::now();
-        let decisions=engine.attribute(&book,&seg,&candidates).unwrap();
+        let slice = ChapterSlice {
+            schema_id: "whisperbook.chapter_slice".into(),
+            schema_version: ARTIFACT_SCHEMA_VERSION,
+            chapter_id: "ch".into(),
+            title: "Authored neural probe".into(),
+            language: language.into(),
+            extent: "chapter".into(),
+            blocks: vec![SliceBlock {
+                block_id: "b".into(),
+                text: text.into(),
+                role: "narration".into(),
+                language: None,
+                language_ranges: None,
+                style_ranges: None,
+            }],
+        };
+        let seg = Segmentation {
+            schema_id: "whisperbook.segmentation".into(),
+            schema_version: ARTIFACT_SCHEMA_VERSION,
+            chapter_slice: dummy.clone(),
+            chapter_id: "ch".into(),
+            spans: engine.segment(&slice, "ch").unwrap(),
+        };
+        let mentions = Mentions {
+            schema_id: "whisperbook.mentions".into(),
+            schema_version: ARTIFACT_SCHEMA_VERSION,
+            chapter_slice: dummy.clone(),
+            segmentation: dummy.clone(),
+            chapter_id: "ch".into(),
+            mentions: engine.mentions(&slice, &seg).unwrap(),
+        };
+        let candidates = engine.reconcile(vec![(dummy.clone(), mentions)]).unwrap();
+        let began = Instant::now();
+        let decisions = engine.attribute(&slice, &seg, &candidates).unwrap();
         let d=decisions.iter().find(|d|!matches!(d.speaker_kind,SpeakerKind::Narrator)).unwrap();
         let actual=d.candidate_id.as_ref().map(|id|candidates.candidates.iter().find(|c|&c.candidate_id==id).unwrap().labels[0].as_str());
         println!("{}",json!({"language":language,"source":text,"expected":wanted,"actual":actual,"seconds":began.elapsed().as_secs_f64(),"peak_rss_bytes":peak_rss_bytes(),"decision":d}));

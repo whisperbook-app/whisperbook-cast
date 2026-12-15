@@ -204,10 +204,10 @@ fn best(row: &[f32]) -> Option<(usize, f64)> {
 /// unsure was tried and left out: on *Pride and Prejudice* it gained 19 lines and lost 19.
 pub(crate) fn answers(
     runs: &[RunInput<'_>],
-    genders: &[Option<crate::gender::Gender>],
+    genders: &[Option<crate::Gender>],
     threshold: f64,
 ) -> Vec<Vec<Option<Answer>>> {
-    use crate::gender::Gender;
+    use crate::Gender;
     runs.iter()
         .map(|run| {
             if !run.open {
@@ -437,7 +437,7 @@ mod description_tests {
 #[cfg(test)]
 mod choice_tests {
     use super::*;
-    use crate::gender::Gender;
+    use crate::Gender;
 
     const T: f64 = 0.977;
     // Roster: 0 Corwin (male), 1 Flora (female), 2 Evelyn (female), 3 Random (male); then "none".

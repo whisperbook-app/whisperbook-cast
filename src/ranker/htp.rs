@@ -192,26 +192,34 @@ impl Bridge {
 
     /// Floats per token in `encode`'s output.
     pub fn hidden(&self) -> usize {
-        unsafe { wb_htp_hidden(self.raw) as usize }
+        usize::try_from(unsafe { wb_htp_hidden(self.raw) }).unwrap_or(0)
     }
 
     /// The smallest bucket holding `n` tokens.
     pub fn bucket_for(&self, n: usize) -> Option<usize> {
         let n = c_int::try_from(n).ok()?;
         match unsafe { wb_htp_bucket_for(self.raw, n) } {
-            0 => None,
-            t => Some(t as usize),
+            t if t > 0 => usize::try_from(t).ok(),
+            _ => None,
         }
     }
 
     /// Maps bucket `t`'s context binaries (in part order) and reads their graphs. Nothing may be resident.
     pub fn stage(&mut self, t: usize, parts: &[&Path]) -> Result<(), BridgeError> {
+        let t = c_int::try_from(t).map_err(|_| BridgeError {
+            kind: Kind::Input,
+            message: format!("bucket {t} out of c_int range"),
+        })?;
         let owned = parts
             .iter()
             .map(|p| c_path(p))
             .collect::<Result<Vec<_>, _>>()?;
         let ptrs: Vec<*const c_char> = owned.iter().map(|p| p.as_ptr()).collect();
-        let rc = unsafe { wb_htp_stage(self.raw, t as c_int, ptrs.as_ptr(), ptrs.len() as c_int) };
+        let nparts = c_int::try_from(ptrs.len()).map_err(|_| BridgeError {
+            kind: Kind::Input,
+            message: format!("{} parts out of c_int range", ptrs.len()),
+        })?;
+        let rc = unsafe { wb_htp_stage(self.raw, t, ptrs.as_ptr(), nparts) };
         self.check(rc)
     }
 
@@ -222,7 +230,10 @@ impl Bridge {
     }
 
     pub fn resident(&self, t: usize) -> bool {
-        unsafe { wb_htp_resident(self.raw, t as c_int) != 0 }
+        let Ok(t) = c_int::try_from(t) else {
+            return false;
+        };
+        unsafe { wb_htp_resident(self.raw, t) != 0 }
     }
 
     /// Frees every resident and staged bucket.
@@ -233,22 +244,24 @@ impl Bridge {
     /// The residual stream after the last layer for `ids`, `ids.len() x hidden` floats into `out`.
     pub fn encode(&mut self, ids: &[i64], out: &mut [f32]) -> Result<Times, BridgeError> {
         let n = ids.len();
-        if out.len() != n * self.hidden() {
+        let n_c = c_int::try_from(n).map_err(|_| BridgeError {
+            kind: Kind::Input,
+            message: format!("{n} tokens out of c_int range"),
+        })?;
+        let hidden = self.hidden();
+        let expected = n.checked_mul(hidden).ok_or_else(|| BridgeError {
+            kind: Kind::Input,
+            message: format!("{n} tokens of {hidden} overflows buffer size"),
+        })?;
+        if out.len() != expected {
             return Err(BridgeError {
                 kind: Kind::Input,
-                message: format!("{} floats for {n} tokens of {}", out.len(), self.hidden()),
+                message: format!("{} floats for {n} tokens of {hidden}", out.len()),
             });
         }
         let mut times = Times::default();
-        let rc = unsafe {
-            wb_htp_encode(
-                self.raw,
-                ids.as_ptr(),
-                n as c_int,
-                out.as_mut_ptr(),
-                &mut times,
-            )
-        };
+        let rc =
+            unsafe { wb_htp_encode(self.raw, ids.as_ptr(), n_c, out.as_mut_ptr(), &mut times) };
         self.check(rc).map(|()| times)
     }
 

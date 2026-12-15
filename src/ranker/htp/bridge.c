@@ -55,6 +55,7 @@
 #define MAXB 4
 #define MAXG 64
 #define MAXC 8
+#define MAXT 16384
 
 typedef struct {  // one shared-memory buffer the DSP maps (rpcmem), used by every graph of a context
     void *data;
@@ -226,10 +227,13 @@ static int load_manifest(wb_htp *h, const char *path) {
     }
     fclose(f);
     if (version != 1 || M->hidden <= 0 || M->hidden > 1024 || M->hidden % 16 || M->layers <= 0 || M->layers > MAXL ||
-        !M->nbuckets || M->vocab <= 0 || M->pad_id < 0 || M->pad_id >= M->vocab)
+        M->nbuckets <= 0 || M->nbuckets > MAXB || M->vocab <= 0 || M->pad_id < 0 || M->pad_id >= M->vocab)
         return fail(h, WB_HTP_E_MODEL, "%s: incomplete manifest", path);
+    if (M->buckets[0] <= 0 || M->buckets[0] > MAXT)
+        return fail(h, WB_HTP_E_MODEL, "%s: bucket size out of range", path);
     for (int k = 1; k < M->nbuckets; k++)
-        if (M->buckets[k] <= M->buckets[k - 1]) return fail(h, WB_HTP_E_MODEL, "%s: buckets not ascending", path);
+        if (M->buckets[k] <= M->buckets[k - 1] || M->buckets[k] > MAXT)
+            return fail(h, WB_HTP_E_MODEL, "%s: buckets not ascending or out of range", path);
     for (int i = 0; i < nsplit; i++) {
         if (split[i] < 0 || split[i] >= M->layers) return fail(h, WB_HTP_E_MODEL, "%s: split layer out of range", path);
         M->split[split[i]] = 1;
@@ -786,9 +790,14 @@ int wb_htp_open(const wb_htp_config *cfg, wb_htp **out, char *err, size_t errlen
     if (!rc && h->norms_size != (size_t)(1 + 2 * M->layers) * M->hidden * 4)
         rc = fail(h, WB_HTP_E_MODEL, "%s: unexpected size", cfg->norms);
     if (!rc) {
-        h->emb = h->emb_map, h->norms = h->norms_map;
-        h->h = malloc((size_t)M->buckets[M->nbuckets - 1] * M->hidden * sizeof(float));
-        if (!h->h) rc = fail(h, WB_HTP_E_MEMORY, "out of memory");
+        const int max_t = M->buckets[M->nbuckets - 1];
+        if (max_t <= 0 || max_t > MAXT) {
+            rc = fail(h, WB_HTP_E_MODEL, "bucket size %d out of range", max_t);
+        } else {
+            h->emb = h->emb_map, h->norms = h->norms_map;
+            h->h = malloc((size_t)max_t * (size_t)M->hidden * sizeof(float));
+            if (!h->h) rc = fail(h, WB_HTP_E_MEMORY, "out of memory");
+        }
     }
     if (!rc) rc = open_qnn(h, cfg);
     if (rc) {

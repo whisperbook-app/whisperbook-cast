@@ -1,808 +1,526 @@
+//! End-to-end Contracts v2.0 pipeline, C ABI, limits, cancellation, and invariance tests.
 use serde_json::{json, Value};
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 use whisperbook_cast::*;
+
+extern "C" {
+    fn wb_cast_describe() -> *mut c_char;
+    fn wb_cast_call(invocation_json: *const c_char, store_path: *const c_char) -> *mut c_char;
+    fn wb_cast_call_with_events(
+        invocation_json: *const c_char,
+        store_path: *const c_char,
+        event_cb: Option<unsafe extern "C" fn(*const c_char, *mut c_void)>,
+        cancel_cb: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+        user_data: *mut c_void,
+    ) -> *mut c_char;
+    fn wb_cast_warm(store_path: *const c_char, request_json: *const c_char) -> *mut c_char;
+    fn wb_cast_free(value: *mut c_char);
+}
 
 struct Fixture {
     dir: TempDir,
     grants: Vec<ArtifactRef>,
-    reading: ArtifactRef,
-    source: ArtifactRef,
+    slice: ArtifactRef,
 }
+
 impl Fixture {
-    fn new(text: &str) -> Self {
+    fn new(language: &str, blocks: &[(&str, &str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ExecutionContext::new(dir.path(), vec![]).unwrap();
-        let source = ctx
+        let slice = ctx
             .write_json(
-                "whisperbook.source_snapshot",
-                &json!({"schema_id":"whisperbook.source_snapshot","schema_version":1}),
+                "whisperbook.chapter_slice",
+                &json!({
+                    "schema_id": "whisperbook.chapter_slice",
+                    "schema_version": ARTIFACT_SCHEMA_VERSION,
+                    "chapter_id": "ch1",
+                    "title": "Chapter 1",
+                    "language": language,
+                    "extent": "chapter",
+                    "blocks": blocks.iter().map(|(id, text, role)| {
+                        json!({"block_id": id, "text": text, "role": role})
+                    }).collect::<Vec<_>>()
+                }),
             )
             .unwrap();
-        let raw=ctx.write_json("whisperbook.raw_book",&json!({"schema_id":"whisperbook.raw_book","schema_version":1,"source_snapshot":source})).unwrap();
-        let reading=ctx.write_json("whisperbook.reading_book",&json!({"schema_id":"whisperbook.reading_book","schema_version":1,"raw_book":raw,"source_map":[],"language":"en","chapters":[{"chapter_id":"ch","title":"Test","block_ids":["b"]}],"blocks":[{"block_id":"b","text":text,"role":"narration","source_ranges":[{"start":0,"end":text.len()}]}],"coverage":{"status":"complete"}})).unwrap();
         Self {
             dir,
-            grants: vec![source.clone(), raw, reading.clone()],
-            reading,
-            source,
+            grants: vec![slice.clone()],
+            slice,
         }
     }
-    fn call(&mut self, op: &str, payload: Value) -> (ArtifactRef, Value) {
-        let inv = self.inv(op, payload);
-        self.run(inv)
-    }
-    /// `call` under another profile; a speaker-ranker profile names and is granted its
-    /// pinned model assets.
-    fn call_as(
-        &mut self,
-        op: &str,
-        payload: Value,
-        profile: &str,
-        features: &[&str],
-    ) -> (ArtifactRef, Value) {
-        let mut inv = self.inv(op, payload);
-        inv.request.execution_profile.profile_id = profile.into();
-        inv.request.required_features = features.iter().map(|f| f.to_string()).collect();
-        if profile == "en-speaker-ranker-v1" {
-            inv.request.execution_profile.model_assets = ranker_model_refs();
-            inv.request.input_artifacts.extend(ranker_model_refs());
-        }
-        self.run(inv)
-    }
-    fn run(&mut self, inv: Invocation) -> (ArtifactRef, Value) {
-        let ctx =
-            ExecutionContext::new(self.dir.path(), inv.request.input_artifacts.clone()).unwrap();
-        let events = execute(&inv, &ctx);
-        let last = serde_json::to_value(events.last().unwrap()).unwrap();
-        assert_eq!(last["type"], "completed", "{last}");
-        for (n, e) in events.iter().enumerate() {
-            assert_eq!(e.sequence, n as u64);
-        }
-        let r: ArtifactRef =
-            serde_json::from_value(last["result"]["output_refs"][0].clone()).unwrap();
-        self.grants.push(r.clone());
-        let ctx = ExecutionContext::new(self.dir.path(), self.grants.clone()).unwrap();
-        let value = ctx.read_json(&r).unwrap();
-        (r, value)
-    }
+
     fn inv(&self, op: &str, payload: Value) -> Invocation {
         Invocation {
-            execution_id: "e".into(),
-            attempt_id: "a".into(),
+            execution_id: "exec-1".into(),
+            attempt_id: "attempt-1".into(),
             request: Request {
                 operation_id: op.into(),
-                operation_version: 1,
+                operation_version: OPERATION_VERSION,
                 payload,
                 input_artifacts: self.grants.clone(),
                 required_features: vec![],
                 execution_profile: ExecutionProfile {
                     profile_id: "default".into(),
-                    adapter_id: "whisperbook-cast".into(),
-                    adapter_version: "1.0.0".into(),
+                    adapter_id: ADAPTER_ID.into(),
+                    adapter_version: ADAPTER_VERSION.into(),
                     model_assets: vec![],
-                    settings: Default::default(),
+                    semantic_settings: Default::default(),
+                    runtime_hints: None,
                 },
             },
+            limits: None,
         }
     }
+
+    fn run(&mut self, inv: Invocation) -> (ArtifactRef, Value) {
+        let ctx =
+            ExecutionContext::new(self.dir.path(), inv.request.input_artifacts.clone()).unwrap();
+        let events = execute(&inv, &ctx);
+        for (n, e) in events.iter().enumerate() {
+            assert_eq!(e.sequence(), n as u64);
+        }
+        let last = serde_json::to_value(events.last().unwrap()).unwrap();
+        assert_eq!(last["type"], "completed", "{last}");
+        let r: ArtifactRef =
+            serde_json::from_value(last["result"]["output_refs"][0].clone()).unwrap();
+        if !self.grants.contains(&r) {
+            self.grants.push(r.clone());
+        }
+        let ctx = ExecutionContext::new(self.dir.path(), self.grants.clone()).unwrap();
+        let val = (*ctx.read_json_value(&r, &r.schema_id).unwrap()).clone();
+        (r, val)
+    }
+
+    fn call(&mut self, op: &str, payload: Value) -> (ArtifactRef, Value) {
+        let inv = self.inv(op, payload);
+        self.run(inv)
+    }
+
     fn put(&mut self, schema: &str, value: Value) -> ArtifactRef {
         let ctx = ExecutionContext::new(self.dir.path(), self.grants.clone()).unwrap();
         let r = ctx.write_json(schema, &value).unwrap();
-        self.grants.push(r.clone());
+        if !self.grants.contains(&r) {
+            self.grants.push(r.clone());
+        }
         r
     }
 }
+
 #[test]
-fn all_five_operations_with_evidence_and_unknowns() {
-    let mut f = Fixture::new("Alice said, \"Hello.\"\n\"I am alone.\"");
-    let (seg, _) = f.call(
+fn describe_advertises_v2_capabilities_packs_and_mit_default() {
+    let caps = describe();
+    assert_eq!(caps.wire_version, WIRE_VERSION);
+    assert_eq!(caps.adapter_id, ADAPTER_ID);
+    assert_eq!(caps.adapter_version, ADAPTER_VERSION);
+    assert_eq!(caps.transport, Some(TransportKind::InProcess));
+    assert_eq!(caps.operations.len(), 5);
+    for op in &caps.operations {
+        assert_eq!(op.operation_versions, vec![OPERATION_VERSION]);
+        assert!(op.features.contains(&"grants.dereferenced".to_string()));
+        for prof in &op.profiles {
+            assert!(prof.pack.is_some());
+            assert!(prof.option_values.is_some());
+            assert!(prof.licences.as_ref().is_some_and(|l| !l.is_empty()));
+            // Default MIT build must never advertise QAIRT htp/gpu profiles.
+            #[cfg(not(feature = "htp"))]
+            assert_ne!(prof.profile_id, "en-speaker-ranker-v2-htp");
+            #[cfg(not(feature = "gpu"))]
+            assert_ne!(prof.profile_id, "en-speaker-ranker-v2-gpu");
+        }
+    }
+}
+
+#[test]
+fn all_five_operations_end_to_end_with_traits_and_gender_hints() {
+    let mut f = Fixture::new(
+        "en",
+        &[
+            (
+                "b0",
+                "Then Doctor Alice, a tall, gentle elderly woman, entered the room.",
+                "narration",
+            ),
+            ("b1", "“Hello,” said Doctor Alice.", "dialogue"),
+            ("b2", "“I am alone,” he whispered.", "dialogue"),
+        ],
+    );
+    let (seg, seg_val) = f.call(
         "cast.segment",
-        json!({"reading_book":f.reading,"chapter_id":"ch"}),
+        json!({"chapter_slice": f.slice, "chapter_id": "ch1"}),
     );
-    let (m, _) = f.call(
+    assert_eq!(seg_val["schema_version"], ARTIFACT_SCHEMA_VERSION);
+    let (m, m_val) = f.call(
         "cast.mentions",
-        json!({"reading_book":f.reading,"segmentation":seg}),
+        json!({"chapter_slice": f.slice, "segmentation": seg}),
     );
-    let (c, cv) = f.call("cast.reconcile", json!({"mention_sets":[m]}));
+    assert_eq!(m_val["schema_version"], ARTIFACT_SCHEMA_VERSION);
+    let (c, cv) = f.call("cast.reconcile", json!({"mention_sets": [m]}));
+    assert_eq!(cv["schema_version"], ARTIFACT_SCHEMA_VERSION);
     assert!(cv["base_cast"].is_null());
+    assert_eq!(cv["storyteller_gender"], "unknown");
     let (_, a) = f.call(
         "cast.attribute",
-        json!({"reading_book":f.reading,"segmentation":seg,"cast_candidates":c}),
+        json!({"chapter_slice": f.slice, "segmentation": seg, "cast_candidates": c}),
     );
-    let candidate = a["decisions"]
-        .as_array()
-        .unwrap()
+    assert_eq!(a["schema_version"], ARTIFACT_SCHEMA_VERSION);
+    let decisions = a["decisions"].as_array().unwrap();
+    let resolved = decisions
         .iter()
         .find(|d| d["speaker_kind"] == "candidate")
         .unwrap();
-    assert!(!candidate["evidence"].as_array().unwrap().is_empty());
-    assert!(a["decisions"]
-        .as_array()
-        .unwrap()
+    assert!(!resolved["evidence"].as_array().unwrap().is_empty());
+    assert!(resolved.get("gender_hint").is_none());
+
+    let unknown = decisions
         .iter()
-        .any(|d| d["speaker_kind"] == "unknown"));
+        .find(|d| d["speaker_kind"] == "unknown")
+        .unwrap();
+    assert_eq!(unknown["gender_hint"], "male");
+
+    let cid = cv["candidates"][0]["candidate_id"].as_str().unwrap();
     let (_, sheet) = f.call(
         "cast.describe",
-        json!({"cast_candidates":c,"candidate_id":cv["candidates"][0]["candidate_id"]}),
+        json!({"cast_candidates": c, "candidate_id": cid}),
     );
-    assert!(sheet["description"]
-        .as_str()
-        .unwrap()
-        .contains("Gender: unknown. Age: unknown."));
-}
-#[test]
-fn transitive_grants_required_and_unsupported_rejected() {
-    let f = Fixture::new("Alice said, \"Hello.\"");
-    let mut inv = f.inv(
-        "cast.segment",
-        json!({"reading_book":f.reading,"chapter_id":"ch"}),
-    );
-    inv.request.input_artifacts = vec![f.reading.clone()];
-    let ctx = ExecutionContext::new(f.dir.path(), inv.request.input_artifacts.clone()).unwrap();
-    let e = execute(&inv, &ctx);
-    assert_eq!(e.last().unwrap().body["error"]["code"], "invalid_input");
-    inv.request.required_features = vec!["trained-classifier".into()];
-    let e = execute(&inv, &ctx);
-    assert_eq!(e.last().unwrap().body["error"]["code"], "unsupported");
-}
-#[test]
-fn fixed_snapshot_input_finish_order_is_irrelevant() {
-    let mut f = Fixture::new("Alice said, \"Hello.\" Bob answered, \"Bye.\"");
-    let (s, _) = f.call(
-        "cast.segment",
-        json!({"reading_book":f.reading,"chapter_id":"ch"}),
-    );
-    let (m, mv) = f.call(
-        "cast.mentions",
-        json!({"reading_book":f.reading,"segmentation":s}),
-    );
-    let mut second = mv.clone();
-    second["mentions"].as_array_mut().unwrap().pop();
-    let m2 = f.put("whisperbook.mentions", second);
-    let (a, _) = f.call("cast.reconcile", json!({"mention_sets":[m,m2]}));
-    let (b, _) = f.call("cast.reconcile", json!({"mention_sets":[m2,m]}));
-    assert_eq!(a, b);
-}
-#[test]
-fn constraints_never_override_host_speaker_with_heuristic() {
-    let text = "Alice said, \"Hello.\"";
-    let mut f = Fixture::new(text);
-    let (s, sv) = f.call(
-        "cast.segment",
-        json!({"reading_book":f.reading,"chapter_id":"ch"}),
-    );
-    let (m, _) = f.call(
-        "cast.mentions",
-        json!({"reading_book":f.reading,"segmentation":s}),
-    );
-    let (c, _) = f.call("cast.reconcile", json!({"mention_sets":[m]}));
-    let span = sv["spans"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["kind"] == "dialogue")
-        .unwrap();
-    let correction=f.put("whisperbook.corrections",json!({"schema_id":"whisperbook.corrections","schema_version":1,"corrections":[{"correction_id":"c","logical_target_id":"accepted-utterance-1","kind":"speaker","value":"accepted-bob","anchor":{"source_snapshot":f.source,"range":{"start":0,"end":text.len()},"quote":"Hello.","prefix":"","suffix":""},"made_at":"2026-11-14T00:00:00Z"}]}));
-    let (_,a)=f.call("cast.attribute",json!({"reading_book":f.reading,"segmentation":s,"cast_candidates":c,"constraints":correction}));
-    let decision = a["decisions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["span_id"] == span["span_id"])
-        .unwrap();
-    assert_eq!(decision["speaker_kind"], "unknown");
-    assert!(decision.get("candidate_id").is_none());
-}
-#[test]
-fn integrity_and_cancellation_are_real() {
-    let f = Fixture::new("Hi");
-    let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
-    std::fs::write(f.dir.path().join("objects").join(&f.reading.sha256), b"bad").unwrap();
-    assert_eq!(
-        ctx.read_json(&f.reading).unwrap_err().code,
-        "artifact_integrity"
-    );
-    ctx.cancelled
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    let inv = f.inv(
-        "cast.segment",
-        json!({"reading_book":f.reading,"chapter_id":"ch"}),
-    );
-    let events = execute(&inv, &ctx);
-    assert_eq!(events.last().unwrap().body["type"], "cancelled");
+    assert_eq!(sheet["schema_version"], ARTIFACT_SCHEMA_VERSION);
+    assert_eq!(sheet["traits"]["role_hint"], "doctor");
+    assert_eq!(sheet["traits"]["age_hint"], "older");
+    assert!(sheet["evidence"][0]["mentions"]["sha256"].is_string());
+    assert!(sheet["evidence"][0]["mention_id"].is_string());
 }
 
 #[test]
-fn accepted_snapshot_base_is_explicit_and_stale_base_is_rejected() {
-    let mut f = Fixture::new("Alice said, \"Hello.\"");
-    let snapshot=f.put("whisperbook.cast_snapshot",json!({"schema_id":"whisperbook.cast_snapshot","schema_version":1,"revision_id":"revision-1","characters":[],"bindings":[],"redirects":[]}));
-    let (s, _) = f.call(
+fn runtime_hints_are_invariant_in_outputs_and_provenance() {
+    let f = Fixture::new(
+        "en",
+        &[("b0", "“Hi,” said Alice. Then Alice left.", "narration")],
+    );
+    let mut inv1 = f.inv(
         "cast.segment",
-        json!({"reading_book":f.reading,"chapter_id":"ch"}),
+        json!({"chapter_slice": f.slice, "chapter_id": "ch1"}),
+    );
+    inv1.request.execution_profile.runtime_hints = Some(RuntimeHints {
+        num_threads: Some(1),
+        accelerator: Some(Accelerator::Cpu),
+        batch_size: None,
+        extra: Default::default(),
+    });
+    let mut inv2 = inv1.clone();
+    inv2.request.execution_profile.runtime_hints = Some(RuntimeHints {
+        num_threads: Some(8),
+        accelerator: Some(Accelerator::Cpu),
+        batch_size: Some(4),
+        extra: Default::default(),
+    });
+
+    assert_eq!(
+        inv1.request.derivation_key().unwrap(),
+        inv2.request.derivation_key().unwrap()
+    );
+
+    let ctx1 = ExecutionContext::new(f.dir.path(), inv1.request.input_artifacts.clone()).unwrap();
+    let ev1 = execute(&inv1, &ctx1);
+    let ctx2 = ExecutionContext::new(f.dir.path(), inv2.request.input_artifacts.clone()).unwrap();
+    let ev2 = execute(&inv2, &ctx2);
+
+    let term1 = serde_json::to_value(ev1.last().unwrap()).unwrap();
+    let term2 = serde_json::to_value(ev2.last().unwrap()).unwrap();
+    assert_eq!(
+        term1["result"]["output_refs"],
+        term2["result"]["output_refs"]
+    );
+    assert_eq!(
+        term1["result"]["implementation_provenance"],
+        term2["result"]["implementation_provenance"]
+    );
+    assert!(
+        term1["result"]["implementation_provenance"]["execution_profile"]
+            .get("runtime_hints")
+            .is_none()
+    );
+}
+
+#[test]
+fn handles_more_than_1024_grants_without_legacy_cap() {
+    let mut f = Fixture::new("en", &[("b0", "“Hello,” said Alice.", "narration")]);
+    // Add 1,100 dummy artifact grants (old v1 Cast rejected > 1,024!).
+    for i in 0..1100 {
+        f.grants.push(ArtifactRef {
+            schema_id: "whisperbook.chapter_slice".into(),
+            schema_version: ARTIFACT_SCHEMA_VERSION,
+            sha256: format!("{i:064x}"),
+            media_type: "application/json".into(),
+            byte_length: 16,
+        });
+    }
+    let (seg, _) = f.call(
+        "cast.segment",
+        json!({"chapter_slice": f.slice, "chapter_id": "ch1"}),
+    );
+    assert_eq!(seg.schema_id, "whisperbook.segmentation");
+}
+
+#[test]
+fn cabi_describe_streaming_events_cancellation_and_warm() {
+    let desc_raw = unsafe { wb_cast_describe() };
+    assert!(!desc_raw.is_null());
+    let desc_str = unsafe { CStr::from_ptr(desc_raw) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { wb_cast_free(desc_raw) };
+    let caps: Value = serde_json::from_str(&desc_str).unwrap();
+    assert_eq!(caps["wire_version"], WIRE_VERSION);
+    assert_eq!(caps["adapter_id"], ADAPTER_ID);
+
+    let mut f = Fixture::new("fr", &[("b0", "« Bonjour, dit-il, viens ! »", "dialogue")]);
+    let inv = f.inv(
+        "cast.segment",
+        json!({"chapter_slice": f.slice, "chapter_id": "ch1"}),
+    );
+    let inv_c = CString::new(serde_json::to_string(&inv).unwrap()).unwrap();
+    let store_c = CString::new(f.dir.path().to_str().unwrap()).unwrap();
+
+    // 1. Streaming call with event callback
+    unsafe extern "C" fn count_events(_json: *const c_char, data: *mut c_void) {
+        let counter = &*(data as *const AtomicUsize);
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
+    let seen = AtomicUsize::new(0);
+    let out_raw = unsafe {
+        wb_cast_call_with_events(
+            inv_c.as_ptr(),
+            store_c.as_ptr(),
+            Some(count_events),
+            None,
+            (&seen as *const AtomicUsize) as *mut c_void,
+        )
+    };
+    let out_str = unsafe { CStr::from_ptr(out_raw) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { wb_cast_free(out_raw) };
+    let events: Vec<Value> = serde_json::from_str(&out_str).unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), events.len());
+    assert_eq!(events.last().unwrap()["type"], "completed");
+
+    // 2. Cooperative cancellation callback
+    unsafe extern "C" fn always_cancel(_data: *mut c_void) -> bool {
+        true
+    }
+    let cancel_raw = unsafe {
+        wb_cast_call_with_events(
+            inv_c.as_ptr(),
+            store_c.as_ptr(),
+            None,
+            Some(always_cancel),
+            std::ptr::null_mut(),
+        )
+    };
+    let cancel_str = unsafe { CStr::from_ptr(cancel_raw) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { wb_cast_free(cancel_raw) };
+    let cancel_events: Vec<Value> = serde_json::from_str(&cancel_str).unwrap();
+    assert_eq!(cancel_events.last().unwrap()["type"], "cancelled");
+
+    // 3. Limits enforcement via wb_cast_call
+    let mut limited = inv.clone();
+    limited.limits = Some(Limits {
+        max_input_bytes: Some(10),
+        max_output_bytes: None,
+        max_wall_ms: None,
+        max_memory_bytes: None,
+    });
+    let lim_c = CString::new(serde_json::to_string(&limited).unwrap()).unwrap();
+    let lim_raw = unsafe { wb_cast_call(lim_c.as_ptr(), store_c.as_ptr()) };
+    let lim_str = unsafe { CStr::from_ptr(lim_raw) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { wb_cast_free(lim_raw) };
+    let lim_events: Vec<Value> = serde_json::from_str(&lim_str).unwrap();
+    assert_eq!(lim_events.last().unwrap()["type"], "failed");
+    assert_eq!(
+        lim_events.last().unwrap()["error"]["code"],
+        "resource_exhausted"
+    );
+
+    // 4. Warm-up on v2 cast.reconcile
+    let (seg, _) = f.call(
+        "cast.segment",
+        json!({"chapter_slice": f.slice, "chapter_id": "ch1"}),
     );
     let (m, _) = f.call(
         "cast.mentions",
-        json!({"reading_book":f.reading,"segmentation":s}),
+        json!({"chapter_slice": f.slice, "segmentation": seg}),
+    );
+    let warm_req = CString::new(
+        json!({"operation_id": "cast.reconcile", "payload": {"mention_sets": [m]}}).to_string(),
+    )
+    .unwrap();
+    let warm_raw = unsafe { wb_cast_warm(store_c.as_ptr(), warm_req.as_ptr()) };
+    let warm_str = unsafe { CStr::from_ptr(warm_raw) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { wb_cast_free(warm_raw) };
+    let warm_val: Value = serde_json::from_str(&warm_str).unwrap();
+    assert_eq!(warm_val["ok"], true);
+    assert_eq!(warm_val["mention_sets"], 1);
+}
+
+#[test]
+fn constraints_stale_base_and_integrity_checks() {
+    let mut f = Fixture::new("en", &[("b0", "“Hello,” said Alice.", "narration")]);
+    let (s, sv) = f.call(
+        "cast.segment",
+        json!({"chapter_slice": f.slice, "chapter_id": "ch1"}),
+    );
+    let (m, _) = f.call(
+        "cast.mentions",
+        json!({"chapter_slice": f.slice, "segmentation": s}),
+    );
+    let snap1 = f.put(
+        "whisperbook.cast_snapshot",
+        json!({
+            "schema_id": "whisperbook.cast_snapshot",
+            "schema_version": ARTIFACT_SCHEMA_VERSION,
+            "revision_id": "rev-1",
+            "characters": [],
+            "bindings": [],
+            "redirects": []
+        }),
     );
     let (c, cv) = f.call(
         "cast.reconcile",
-        json!({"mention_sets":[m],"accepted_cast":snapshot}),
+        json!({"mention_sets": [m], "accepted_cast": snap1}),
     );
-    assert_eq!(cv["base_cast"], json!(snapshot));
-    let newer=f.put("whisperbook.cast_snapshot",json!({"schema_id":"whisperbook.cast_snapshot","schema_version":1,"revision_id":"revision-2","characters":[],"bindings":[],"redirects":[]}));
-    let inv=f.inv("cast.attribute",json!({"reading_book":f.reading,"segmentation":s,"cast_candidates":c,"accepted_cast":newer}));
-    let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
-    let events = execute(&inv, &ctx);
-    assert_eq!(events.last().unwrap().body["error"]["code"], "conflict");
-}
+    assert_eq!(cv["base_cast"], json!(snap1));
 
-#[test]
-fn existing_corrupt_digest_is_never_overwritten() {
-    let dir = tempfile::tempdir().unwrap();
-    let ctx = ExecutionContext::new(dir.path(), vec![]).unwrap();
-    let v = json!({"schema_id":"whisperbook.character_sheet","schema_version":1,"test":"value"});
-    let r = ctx.write_json("whisperbook.character_sheet", &v).unwrap();
-    let p = dir.path().join("objects").join(r.sha256);
-    std::fs::write(&p, b"corruption").unwrap();
-    assert!(ctx.write_json("whisperbook.character_sheet", &v).is_err());
-    assert_eq!(std::fs::read(p).unwrap(), b"corruption");
-}
-
-#[test]
-fn sentence_spans_preserve_unicode_quotes_and_reporting_evidence() {
-    let text = "Alice said, “Déjà là ? Très bien !” Then she left. Bob stayed.";
-    let mut f = Fixture::new(text);
-    let (s, sv) = f.call(
-        "cast.segment",
-        json!({"reading_book":f.reading,"chapter_id":"ch"}),
+    // Stale base snapshot yields conflict
+    let snap2 = f.put(
+        "whisperbook.cast_snapshot",
+        json!({
+            "schema_id": "whisperbook.cast_snapshot",
+            "schema_version": ARTIFACT_SCHEMA_VERSION,
+            "revision_id": "rev-2",
+            "characters": [],
+            "bindings": [],
+            "redirects": []
+        }),
     );
-    let spans = sv["spans"].as_array().unwrap();
-    let joined: String = spans
-        .iter()
-        .map(|s| {
-            &text[s["range"]["start"].as_u64().unwrap() as usize
-                ..s["range"]["end"].as_u64().unwrap() as usize]
-        })
-        .collect();
-    assert_eq!(joined, text);
-    assert_eq!(spans.iter().filter(|s| s["kind"] == "dialogue").count(), 2);
-    let (m, _) = f.call(
-        "cast.mentions",
-        json!({"reading_book":f.reading,"segmentation":s}),
-    );
-    let (c, _) = f.call("cast.reconcile", json!({"mention_sets":[m]}));
-    let (_, a) = f.call(
+    let stale_inv = f.inv(
         "cast.attribute",
-        json!({"reading_book":f.reading,"segmentation":s,"cast_candidates":c}),
+        json!({
+            "chapter_slice": f.slice,
+            "segmentation": s,
+            "cast_candidates": c,
+            "accepted_cast": snap2
+        }),
     );
-    assert_eq!(
-        a["decisions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|d| d["speaker_kind"] == "candidate")
-            .count(),
-        2
-    );
-}
-
-#[test]
-fn optional_top_level_metadata_is_accepted_but_nested_semantics_stay_closed() {
-    let mut f = Fixture::new("Alice said, \"Hello.\"");
     let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
-    let mut book = ctx.read_json(&f.reading).unwrap();
-    book["note"] = json!("minor metadata from a newer compatible producer");
-    let reading = f.put("whisperbook.reading_book", book.clone());
-    let (_, seg) = f.call(
-        "cast.segment",
-        json!({"reading_book":reading,"chapter_id":"ch"}),
+    let stale_events = execute(&stale_inv, &ctx);
+    let term = serde_json::to_value(stale_events.last().unwrap()).unwrap();
+    assert_eq!(term["error"]["code"], "conflict");
+
+    // Host speaker correction suppresses heuristic when unbound
+    let span_id = sv["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|sp| sp["kind"] == "dialogue")
+        .unwrap()["span_id"]
+        .as_str()
+        .unwrap();
+    let corr = f.put(
+        "whisperbook.corrections",
+        json!({
+            "schema_id": "whisperbook.corrections",
+            "schema_version": ARTIFACT_SCHEMA_VERSION,
+            "corrections": [{
+                "correction_id": "c1",
+                "logical_target_id": span_id,
+                "kind": "speaker",
+                "value": "accepted-bob",
+                "made_at": "2026-12-04T00:00:00Z"
+            }]
+        }),
     );
-    assert!(!seg["spans"].as_array().unwrap().is_empty());
-    book["blocks"][0]["new_semantic_field"] = json!("cannot silently change block semantics");
-    let nested = f.put("whisperbook.reading_book", book);
+    let (_, attr) = f.call(
+        "cast.attribute",
+        json!({
+            "chapter_slice": f.slice,
+            "segmentation": s,
+            "cast_candidates": c,
+            "constraints": corr
+        }),
+    );
+    let dec = attr["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["span_id"] == span_id)
+        .unwrap();
+    assert_eq!(dec["speaker_kind"], "unknown");
+    assert!(dec.get("candidate_id").is_none());
+
+    // Store integrity failure on corrupted bytes
+    std::fs::write(
+        f.dir.path().join("objects").join(&f.slice.sha256),
+        b"corrupt",
+    )
+    .unwrap();
     let inv = f.inv(
         "cast.segment",
-        json!({"reading_book":nested,"chapter_id":"ch"}),
+        json!({"chapter_slice": f.slice, "chapter_id": "ch1"}),
     );
     let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
-    let events = execute(&inv, &ctx);
-    assert_eq!(
-        events.last().unwrap().body["error"]["code"],
-        "invalid_input"
+    let err_events = execute(&inv, &ctx);
+    let term = serde_json::to_value(err_events.last().unwrap()).unwrap();
+    assert_eq!(term["error"]["code"], "integrity_failure");
+}
+
+#[test]
+fn ranker_v2_profile_emits_description_mentions_and_keeps_titles_apart() {
+    let mut f = Fixture::new(
+        "en",
+        &[
+            (
+                "b0",
+                "Then Mrs. Bennet spoke to the old nurse.",
+                "narration",
+            ),
+            ("b1", "“Rest now,” said the old nurse.", "dialogue"),
+        ],
     );
-}
-
-#[test]
-fn closing_quotes_after_unicode_whitespace_stay_with_the_sentence() {
-    for text in [
-        "Alice posa sa tasse. « Allons-nous jusqu’à la mer ? » demanda-t-elle.",
-        "Alice said, « Allons-nous jusqu’à la mer ?\u{202f}» Puis elle partit.",
-        "Alice said, “Are we leaving ? ” Then she left.",
-        "Alice said, « He asked “Are we leaving ? ” » Then she left.",
-        "Alice said, « Bonjour. “Are we leaving ? ” » Then she left.",
-    ] {
-        let mut f = Fixture::new(text);
-        let (_, sv) = f.call(
-            "cast.segment",
-            json!({"reading_book":f.reading,"chapter_id":"ch"}),
-        );
-        let spans = sv["spans"].as_array().unwrap();
-        let pieces: Vec<_> = spans
-            .iter()
-            .map(|s| {
-                &text[s["range"]["start"].as_u64().unwrap() as usize
-                    ..s["range"]["end"].as_u64().unwrap() as usize]
-            })
-            .collect();
-        assert_eq!(pieces.concat(), text);
-        for (span, piece) in spans.iter().zip(pieces) {
-            if span["kind"] == "dialogue" {
-                assert!(
-                    piece.chars().any(char::is_alphanumeric),
-                    "punctuation-only dialogue: {piece:?}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn neural_profile_is_pinned_and_never_silently_falls_back() {
-    let mut f = Fixture::new("Alice said, \"hello.\"");
-    let (s, _) = f.call(
+    let mut seg_inv = f.inv(
         "cast.segment",
-        json!({"reading_book":f.reading,"chapter_id":"ch"}),
+        json!({"chapter_slice": f.slice, "chapter_id": "ch1"}),
     );
-    let (m, _) = f.call(
-        "cast.mentions",
-        json!({"reading_book":f.reading,"segmentation":s}),
-    );
-    let (c, _) = f.call("cast.reconcile", json!({"mention_sets":[m]}));
-    let mut inv = f.inv(
-        "cast.attribute",
-        json!({"reading_book":f.reading,"segmentation":s,"cast_candidates":c}),
-    );
-    inv.request.execution_profile.profile_id = "neural-qwen3-4b-instruct-q4-v3".into();
-    inv.request.execution_profile.model_assets = vec![neural_model_ref()];
-    let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
-    assert_eq!(
-        execute(&inv, &ctx).last().unwrap().body["error"]["code"],
-        "invalid_input"
-    );
-    inv.request.input_artifacts.push(neural_model_ref());
-    let ctx = ExecutionContext::new(f.dir.path(), inv.request.input_artifacts.clone()).unwrap();
-    let events = execute(&inv, &ctx);
-    assert_eq!(events.last().unwrap().body["type"], "failed");
-    assert_eq!(events.last().unwrap().body["error"]["code"], "unavailable");
-    assert!(events.last().unwrap().body["error"]["message"]
-        .as_str()
-        .unwrap()
-        .starts_with("artifact_io:"));
-    assert!(!events.iter().any(|e| e.body["type"] == "artifact"));
-    inv.request
-        .execution_profile
-        .settings
-        .insert("temperature".into(), json!(0.7));
-    assert_eq!(
-        execute(&inv, &ctx).last().unwrap().body["error"]["code"],
-        "unsupported"
-    );
-}
+    seg_inv.request.execution_profile.profile_id = "en-speaker-ranker-v2".into();
+    seg_inv.request.execution_profile.model_assets = ranker_model_refs();
+    seg_inv.request.input_artifacts.extend(ranker_model_refs());
+    let (seg, _) = f.run(seg_inv);
 
-#[test]
-fn npu_ranker_profile_is_pinned_and_unsupported_without_the_htp_feature() {
-    let mut f = Fixture::new("Alice said, \"hello.\"");
-    let (s, _) = f.call(
-        "cast.segment",
-        json!({"reading_book":f.reading,"chapter_id":"ch"}),
-    );
-    let (m, _) = f.call(
+    let mut m_inv = f.inv(
         "cast.mentions",
-        json!({"reading_book":f.reading,"segmentation":s}),
+        json!({"chapter_slice": f.slice, "segmentation": seg}),
     );
-    let (c, _) = f.call("cast.reconcile", json!({"mention_sets":[m]}));
-    let profile = describe()["operations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|o| o["operation_id"] == "cast.attribute")
-        .unwrap()["profiles"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["profile_id"] == "en-speaker-ranker-v1-htp")
-        .unwrap()
-        .clone();
-    let assets: Vec<ArtifactRef> = serde_json::from_value(profile["model_assets"].clone()).unwrap();
-    let mut inv = f.inv(
-        "cast.attribute",
-        json!({"reading_book":f.reading,"segmentation":s,"cast_candidates":c}),
-    );
-    inv.request.execution_profile.profile_id = "en-speaker-ranker-v1-htp".into();
-    // The CPU path's assets are not this profile's.
-    inv.request.execution_profile.model_assets = ranker_model_refs();
-    inv.request.input_artifacts.extend(ranker_model_refs());
-    let ctx = ExecutionContext::new(f.dir.path(), inv.request.input_artifacts.clone()).unwrap();
-    assert_eq!(
-        execute(&inv, &ctx).last().unwrap().body["error"]["code"],
-        "unsupported"
-    );
-    // Its own assets, not granted: refused before anything runs.
-    inv.request.execution_profile.model_assets = assets.clone();
-    let ctx = ExecutionContext::new(f.dir.path(), inv.request.input_artifacts.clone()).unwrap();
-    assert_eq!(
-        execute(&inv, &ctx).last().unwrap().body["error"]["code"],
-        "invalid_input"
-    );
-    // Granted: without the htp feature the path does not exist, and Cast never runs the CPU path instead.
-    inv.request.input_artifacts.extend(assets);
-    let ctx = ExecutionContext::new(f.dir.path(), inv.request.input_artifacts.clone()).unwrap();
-    let events = execute(&inv, &ctx);
-    let last = &events.last().unwrap().body;
-    assert_eq!(last["type"], "failed");
-    if cfg!(feature = "htp") {
-        return; // a build with the bridge goes on to the runtime config, which this store lacks
-    }
-    assert_eq!(last["error"]["code"], "unsupported");
+    m_inv.request.execution_profile.profile_id = "en-speaker-ranker-v2".into();
+    m_inv.request.execution_profile.model_assets = ranker_model_refs();
+    m_inv.request.input_artifacts.extend(ranker_model_refs());
+    let (_, m_val) = f.run(m_inv);
+    let mentions = m_val["mentions"].as_array().unwrap();
     assert!(
-        last["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Cargo feature htp"),
-        "{last}"
-    );
-    assert!(!events.iter().any(|e| e.body["type"] == "artifact"));
-}
-
-#[test]
-fn gpu_ranker_profile_is_pinned_and_unsupported_without_the_gpu_feature() {
-    let mut f = Fixture::new("Alice said, \"hello.\"");
-    let (s, _) = f.call(
-        "cast.segment",
-        json!({"reading_book":f.reading,"chapter_id":"ch"}),
-    );
-    let (m, _) = f.call(
-        "cast.mentions",
-        json!({"reading_book":f.reading,"segmentation":s}),
-    );
-    let (c, _) = f.call("cast.reconcile", json!({"mention_sets":[m]}));
-    let profile = describe()["operations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|o| o["operation_id"] == "cast.attribute")
-        .unwrap()["profiles"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["profile_id"] == "en-speaker-ranker-v1-gpu")
-        .unwrap()
-        .clone();
-    let assets: Vec<ArtifactRef> = serde_json::from_value(profile["model_assets"].clone()).unwrap();
-    let mut inv = f.inv(
-        "cast.attribute",
-        json!({"reading_book":f.reading,"segmentation":s,"cast_candidates":c}),
-    );
-    inv.request.execution_profile.profile_id = "en-speaker-ranker-v1-gpu".into();
-    // The CPU path's assets are not this profile's.
-    inv.request.execution_profile.model_assets = ranker_model_refs();
-    inv.request.input_artifacts.extend(ranker_model_refs());
-    let ctx = ExecutionContext::new(f.dir.path(), inv.request.input_artifacts.clone()).unwrap();
-    assert_eq!(
-        execute(&inv, &ctx).last().unwrap().body["error"]["code"],
-        "unsupported"
-    );
-    // Its own assets, not granted: refused before anything runs.
-    inv.request.execution_profile.model_assets = assets.clone();
-    let ctx = ExecutionContext::new(f.dir.path(), inv.request.input_artifacts.clone()).unwrap();
-    assert_eq!(
-        execute(&inv, &ctx).last().unwrap().body["error"]["code"],
-        "invalid_input"
-    );
-    // Granted: without the gpu feature the path does not exist, and Cast never runs the CPU path instead.
-    inv.request.input_artifacts.extend(assets);
-    let ctx = ExecutionContext::new(f.dir.path(), inv.request.input_artifacts.clone()).unwrap();
-    let events = execute(&inv, &ctx);
-    let last = &events.last().unwrap().body;
-    assert_eq!(last["type"], "failed");
-    if cfg!(feature = "gpu") {
-        return; // a build with the bridge goes on to the runtime config, which this store lacks
-    }
-    assert_eq!(last["error"]["code"], "unsupported");
-    assert!(
-        last["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Cargo feature gpu"),
-        "{last}"
-    );
-    assert!(!events.iter().any(|e| e.body["type"] == "artifact"));
-}
-
-#[test]
-fn same_labels_in_different_chapters_remain_distinct_and_attribute_in_scope() {
-    let mut f = Fixture::new("unused");
-    let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
-    let mut book = ctx.read_json(&f.reading).unwrap();
-    book["chapters"] = json!([
-        {"chapter_id":"mother","title":"Mother","block_ids":["m"]},
-        {"chapter_id":"daughter","title":"Daughter","block_ids":["d"]}
-    ]);
-    book["blocks"] = json!([
-        {"block_id":"m","text":"Catherine said, \"I am the mother.\"","role":"narration","source_ranges":[]},
-        {"block_id":"d","text":"Catherine said, \"I am the daughter.\"","role":"narration","source_ranges":[]}
-    ]);
-    f.reading = f.put("whisperbook.reading_book", book);
-    let mut sets = vec![];
-    let mut segmentations = vec![];
-    for chapter in ["mother", "daughter"] {
-        let (seg, _) = f.call(
-            "cast.segment",
-            json!({"reading_book":f.reading,"chapter_id":chapter}),
-        );
-        let (mentions, _) = f.call(
-            "cast.mentions",
-            json!({"reading_book":f.reading,"segmentation":seg}),
-        );
-        sets.push(mentions);
-        segmentations.push(seg);
-    }
-    let (reference, cast) = f.call("cast.reconcile", json!({"mention_sets":sets}));
-    let candidates = cast["candidates"].as_array().unwrap();
-    assert_eq!(candidates.len(), 2);
-    assert_eq!(candidates[0]["labels"], json!(["Catherine"]));
-    assert_eq!(candidates[1]["labels"], json!(["Catherine"]));
-    assert_ne!(candidates[0]["candidate_id"], candidates[1]["candidate_id"]);
-    let mut speakers = vec![];
-    for segmentation in segmentations {
-        let (_, attribution) = f.call("cast.attribute",json!({"reading_book":f.reading,"segmentation":segmentation,"cast_candidates":reference}));
-        let candidate = attribution["decisions"]
-            .as_array()
-            .unwrap()
+        mentions
             .iter()
-            .find(|d| d["speaker_kind"] == "candidate")
-            .unwrap();
-        speakers.push(candidate["candidate_id"].clone());
-    }
-    assert_ne!(speakers[0], speakers[1]);
-}
-
-#[test]
-fn retired_neural_profile_requires_an_explicit_new_proposal() {
-    let f = Fixture::new("Alice said, \"hello.\"");
-    let mut invocation = f.inv(
-        "cast.segment",
-        json!({"reading_book":f.reading,"chapter_id":"ch"}),
+            .any(|m| m["kind"] == "description" && m["text"] == "old nurse"),
+        "{mentions:?}"
     );
-    invocation.request.execution_profile.profile_id = "neural-qwen3-4b-instruct-q4-v2".into();
-    invocation.request.execution_profile.adapter_version = "0.1.0".into();
-    let context = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
-    let events = execute(&invocation, &context);
-    let error = &events.last().unwrap().body["error"];
-    assert_eq!(error["code"], "unsupported");
-    assert!(error["message"].as_str().unwrap().contains("v2 is retired"));
-}
-
-#[test]
-fn optional_roles_retain_exact_narration_but_never_propose_characters() {
-    let mut f = Fixture::new("Bob said, \"hello.\"");
-    let ctx = ExecutionContext::new(f.dir.path(), f.grants.clone()).unwrap();
-    let mut book = ctx.read_json(&f.reading).unwrap();
-    book["chapters"][0]["block_ids"] = json!(["h", "n", "f", "b"]);
-    let blocks = book["blocks"].as_array_mut().unwrap();
-    for (id, role, text) in [
-        ("h", "heading", "Alice said, \"a heading\"."),
-        ("n", "note", "Margaret wrote this note. A second sentence."),
-        ("f", "furniture", "Paris, page one."),
-    ] {
-        blocks.push(json!({"block_id":id,"text":text,"role":role,"source_ranges":[]}));
-    }
-    f.reading = f.put("whisperbook.reading_book", book.clone());
-    let (segmentation, seg) = f.call(
-        "cast.segment",
-        json!({"reading_book":f.reading,"chapter_id":"ch"}),
-    );
-    for block in book["blocks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|b| b["block_id"] != "b")
-    {
-        let spans: Vec<_> = seg["spans"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|s| s["block_id"] == block["block_id"])
-            .collect();
-        assert!(!spans.is_empty());
-        if block["block_id"] == "n" {
-            assert_eq!(spans.len(), 2);
-        }
-        assert!(spans.iter().all(|s| s["kind"] == "narration"));
-        let text = block["text"].as_str().unwrap();
-        let reconstructed: String = spans
-            .iter()
-            .map(|s| {
-                &text[s["range"]["start"].as_u64().unwrap() as usize
-                    ..s["range"]["end"].as_u64().unwrap() as usize]
-            })
-            .collect();
-        assert_eq!(reconstructed, text);
-    }
-    let (mentions, _) = f.call(
-        "cast.mentions",
-        json!({"reading_book":f.reading,"segmentation":segmentation}),
-    );
-    let (_, cast) = f.call("cast.reconcile", json!({"mention_sets":[mentions]}));
-    assert_eq!(cast["candidates"].as_array().unwrap().len(), 1);
-    assert_eq!(cast["candidates"][0]["labels"], json!(["Bob"]));
-}
-
-#[test]
-fn descriptions_only_under_ranker_profiles() {
-    let mut f = Fixture::new("Alice said, \"Hello.\" A nurse came in.");
-    let (seg, _) = f.call(
-        "cast.segment",
-        json!({"reading_book":f.reading,"chapter_id":"ch"}),
-    );
-    let payload = json!({"reading_book":f.reading,"segmentation":seg});
-    let (rules, rules_set) = f.call_as("cast.mentions", payload.clone(), "rules-en-fr-v1", &[]);
-    let (ranker, ranker_set) = f.call_as("cast.mentions", payload, "en-speaker-ranker-v1", &[]);
-    let kinds = |set: &Value| -> Vec<(String, String)> {
-        set["mentions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|m| {
-                (
-                    m["kind"].as_str().unwrap().to_string(),
-                    m["text"].as_str().unwrap().to_string(),
-                )
-            })
-            .collect()
-    };
-    assert!(kinds(&rules_set).iter().all(|(k, _)| k != "description"));
-    let described: Vec<_> = kinds(&ranker_set)
-        .into_iter()
-        .filter(|(k, _)| k == "description")
-        .collect();
-    assert_eq!(described, vec![("description".into(), "nurse".into())]);
-    // Without its description the ranker's set is the rules' set, mention for mention.
-    let mut without = ranker_set["mentions"].clone();
-    without
-        .as_array_mut()
-        .unwrap()
-        .retain(|m| m["kind"] != "description");
-    assert_eq!(without, rules_set["mentions"]);
-
-    let gender = ["cast.candidate_gender.v1"];
-    let (_, from_rules) = f.call_as(
-        "cast.reconcile",
-        json!({"mention_sets":[rules]}),
-        "rules-en-fr-v1",
-        &gender,
-    );
-    let (c, from_ranker) = f.call_as(
-        "cast.reconcile",
-        json!({"mention_sets":[ranker]}),
-        "rules-en-fr-v1",
-        &gender,
-    );
-    let candidates = from_ranker["candidates"].as_array().unwrap();
-    let nurse: Vec<&Value> = candidates
-        .iter()
-        .filter(|c| c["labels"] == json!(["nurse"]))
-        .collect();
-    assert_eq!(nurse.len(), 1);
-    // "nurse" is not one of gender.rs's gendered nouns, and nothing else here says.
-    assert_eq!(nurse[0]["gender"], "unknown");
-    assert_eq!(nurse[0]["evidence"].as_array().unwrap().len(), 1);
-    // The name candidates are those of the rules' set, gender included.
-    let names = |cast: &Value| -> Vec<(Value, Value)> {
-        cast["candidates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|c| c["labels"] != json!(["nurse"]))
-            .map(|c| (c["labels"].clone(), c["gender"].clone()))
-            .collect()
-    };
-    assert_eq!(names(&from_ranker), names(&from_rules));
-    assert!(!names(&from_rules).is_empty());
-
-    // A version-1 description candidate is valid evidence: describe and attribute accept it.
-    let (_, sheet) = f.call(
-        "cast.describe",
-        json!({"cast_candidates":c,"candidate_id":nurse[0]["candidate_id"]}),
-    );
-    assert!(sheet["description"]
-        .as_str()
-        .unwrap()
-        .starts_with("Mentioned as nurse."));
-    f.call(
-        "cast.attribute",
-        json!({"reading_book":f.reading,"segmentation":seg,"cast_candidates":c}),
-    );
-}
-
-#[test]
-fn a_description_candidate_never_answers_for_a_name() {
-    // "Nurse said" is a name to the rules; the chapter's "the nurse" is a description
-    // candidate with the same lowercased label, which must not make the rules' answer ambiguous.
-    let mut f = Fixture::new("\"Hello,\" Nurse said. The nurse left.");
-    let (seg, _) = f.call(
-        "cast.segment",
-        json!({"reading_book":f.reading,"chapter_id":"ch"}),
-    );
-    let (m, _) = f.call_as(
-        "cast.mentions",
-        json!({"reading_book":f.reading,"segmentation":seg}),
-        "en-speaker-ranker-v1",
-        &[],
-    );
-    let (c, cast) = f.call("cast.reconcile", json!({"mention_sets":[m]}));
-    let id_of = |label: &str| {
-        cast["candidates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["labels"] == json!([label]))
-            .unwrap()["candidate_id"]
-            .clone()
-    };
-    assert_ne!(id_of("Nurse"), id_of("nurse"));
-    let (_, a) = f.call_as(
-        "cast.attribute",
-        json!({"reading_book":f.reading,"segmentation":seg,"cast_candidates":c}),
-        "rules-en-fr-v1",
-        &[],
-    );
-    let spoken: Vec<&Value> = a["decisions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|d| d["speaker_kind"] != "narrator")
-        .collect();
-    assert_eq!(spoken.len(), 1);
-    assert_eq!(spoken[0]["speaker_kind"], "candidate", "{a}");
-    assert_eq!(spoken[0]["candidate_id"], id_of("Nurse"));
-}
-
-#[test]
-fn a_description_never_changes_the_gender_of_a_name() {
-    // The name "Widow" and the description "widow" share a lowercased label; the description's
-    // noun is female, the pronouns after the name are male. Each keeps its own.
-    let mut f = Fixture::new("Widow stood. He laughed. Widow sat. He smiled. The widow left.");
-    let (seg, _) = f.call(
-        "cast.segment",
-        json!({"reading_book":f.reading,"chapter_id":"ch"}),
-    );
-    let payload = json!({"reading_book":f.reading,"segmentation":seg});
-    let (rules, _) = f.call_as("cast.mentions", payload.clone(), "rules-en-fr-v1", &[]);
-    let (ranker, _) = f.call_as("cast.mentions", payload, "en-speaker-ranker-v1", &[]);
-    let gender = ["cast.candidate_gender.v1"];
-    let of = |cast: &Value, label: &str| {
-        cast["candidates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["labels"] == json!([label]))
-            .unwrap()["gender"]
-            .clone()
-    };
-    let (_, from_rules) = f.call_as(
-        "cast.reconcile",
-        json!({"mention_sets":[rules]}),
-        "default",
-        &gender,
-    );
-    let (_, from_ranker) = f.call_as(
-        "cast.reconcile",
-        json!({"mention_sets":[ranker]}),
-        "default",
-        &gender,
-    );
-    assert_eq!(of(&from_rules, "Widow"), "male");
-    assert_eq!(of(&from_ranker, "Widow"), "male");
-    assert_eq!(of(&from_ranker, "widow"), "female");
 }

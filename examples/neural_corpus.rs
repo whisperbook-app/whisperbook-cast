@@ -1,7 +1,6 @@
 //! Opt-in semantic development evaluation, independent of host implementations.
 use serde::Deserialize;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{path::Path, time::Instant};
 use whisperbook_cast::*;
 #[derive(Deserialize)]
@@ -31,56 +30,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("{}", corpus.purpose);
     println!(
         "{}",
-        json!({"evaluation_metadata":{"adapter_version":env!("CARGO_PKG_VERSION"),"model":neural_model_ref(),"configuration":neural_configuration(),"corpus_sha256":format!("{:x}",Sha256::digest(&corpus_bytes)),"purpose":corpus.purpose}})
+        json!({"evaluation_metadata":{"adapter_version":env!("CARGO_PKG_VERSION"),"model":neural_model_ref(),"configuration":neural_configuration(),"corpus_sha256":wire::sha256_hex(&corpus_bytes),"purpose":corpus.purpose}})
     );
     let ctx = ExecutionContext::new(&args[1], vec![neural_model_ref()])?;
     let engine = NeuralEngine { context: &ctx };
     let dummy = ArtifactRef {
-        schema_id: "whisperbook.reading_book".into(),
-        schema_version: 1,
+        schema_id: "whisperbook.chapter_slice".into(),
+        schema_version: ARTIFACT_SCHEMA_VERSION,
         sha256: "a".repeat(64),
         media_type: "application/json".into(),
         byte_length: 1,
     };
     let (mut correct, mut total, mut failures) = (0, 0, 0);
     for case in corpus.cases {
-        let book = ReadingBook {
-            schema_id: "whisperbook.reading_book".into(),
-            schema_version: 1,
-            raw_book: dummy.clone(),
-            source_map: vec![],
+        let slice = ChapterSlice {
+            schema_id: "whisperbook.chapter_slice".into(),
+            schema_version: ARTIFACT_SCHEMA_VERSION,
+            chapter_id: "ch".into(),
+            title: "Development evaluation".into(),
             language: case.language.clone(),
-            chapters: vec![Chapter {
-                chapter_id: "ch".into(),
-                title: "Development evaluation".into(),
-                block_ids: vec!["b".into()],
-            }],
-            blocks: vec![Block {
+            extent: "chapter".into(),
+            blocks: vec![SliceBlock {
                 block_id: "b".into(),
                 text: case.text.clone(),
                 role: "narration".into(),
-                source_ranges: vec![],
+                language: None,
+                language_ranges: None,
+                style_ranges: None,
             }],
-            coverage: json!({"status":"complete"}),
         };
         let segmentation = Segmentation {
             schema_id: "whisperbook.segmentation".into(),
-            schema_version: 1,
-            reading_book: dummy.clone(),
+            schema_version: ARTIFACT_SCHEMA_VERSION,
+            chapter_slice: dummy.clone(),
             chapter_id: "ch".into(),
-            spans: engine.segment(&book, "ch")?,
+            spans: engine.segment(&slice, "ch")?,
         };
         let mentions = Mentions {
             schema_id: "whisperbook.mentions".into(),
-            schema_version: 1,
-            reading_book: dummy.clone(),
+            schema_version: ARTIFACT_SCHEMA_VERSION,
+            chapter_slice: dummy.clone(),
             segmentation: dummy.clone(),
             chapter_id: "ch".into(),
-            mentions: engine.mentions(&book, &segmentation)?,
+            mentions: engine.mentions(&slice, &segmentation)?,
         };
         let candidates = engine.reconcile(vec![(dummy.clone(), mentions)])?;
         let began = Instant::now();
-        let result = engine.attribute(&book, &segmentation, &candidates);
+        let result = engine.attribute(&slice, &segmentation, &candidates);
         match result {
             Ok(decisions) => {
                 let mut targets = vec![];
